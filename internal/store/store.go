@@ -486,6 +486,13 @@ func (s *Store) OperationByKey(ownerScope, key string) (Operation, error) {
 	return o, err
 }
 
+// ForgetRequestKey frees an operation's request key, so a new request
+// with that key starts a new operation; the operation itself is kept.
+func (s *Store) ForgetRequestKey(opID string) error {
+	_, err := s.db.Exec(`UPDATE operations SET request_key='' WHERE id=?`, opID)
+	return err
+}
+
 // OpenOperation returns the env's pending/unknown operation of a kind.
 func (s *Store) OpenOperation(envID string, kind OpKind) (Operation, error) {
 	o, err := scanOp(s.db.QueryRow(opSelect+` WHERE env=? AND kind=? AND outcome IN ('pending','unknown') ORDER BY created DESC LIMIT 1`, envID, string(kind)))

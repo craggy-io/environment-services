@@ -197,7 +197,20 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 		m.provMu.Lock()
 		// Idempotent join.
 		if in.key != "" && !in.warm {
-			if existing, err := m.store.OperationByKey(in.scope, in.key); err == nil {
+			existing, err := m.store.OperationByKey(in.scope, in.key)
+			if err == nil {
+				// A key whose environment has ended (released, destroyed,
+				// failed) names nothing any more: it is freed, and the
+				// request provisions a new one under it.
+				if ended, gerr := m.store.GetEnv(existing.Env); gerr == nil && ended.Phase.Terminal() {
+					if ferr := m.store.ForgetRequestKey(existing.ID); ferr != nil {
+						m.provMu.Unlock()
+						return store.Env{}, store.Lease{}, ferr
+					}
+					err = store.ErrNotFound
+				}
+			}
+			if err == nil {
 				if existing.RequestDigest != in.digest {
 					m.provMu.Unlock()
 					return store.Env{}, store.Lease{}, fmt.Errorf("%w: request key %q reused with a different request", envspec.ErrConflict, in.key)

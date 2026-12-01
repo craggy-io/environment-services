@@ -67,6 +67,34 @@ func eventually(t *testing.T, what string, cond func() bool) {
 
 var ownerA = envspec.Owner{ID: "agent:test", Session: "s1"}
 
+// A key whose environment was released names nothing: provisioning with it
+// again makes a new environment, where before it answered the old
+// operation as failed for good.
+func TestAKeyIsFreeAgainOnceItsEnvironmentIsReleased(t *testing.T) {
+	world := envtestfake.NewWorld()
+	created := envtestfake.NewCreated(world, envspec.Container)
+	m := openMgr(t, testConfig(t.TempDir(), created))
+	spec := envspec.Spec{Profile: "fake", Key: "lab-device"}
+	first, err := m.Provision(context.Background(), ownerA, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := m.Provision(context.Background(), ownerA, spec)
+	if err != nil || again.EnvID != first.EnvID {
+		t.Fatalf("while held: %v, %s, want %s", err, again.EnvID, first.EnvID)
+	}
+	if err := m.Release(context.Background(), first.EnvID); err != nil {
+		t.Fatal(err)
+	}
+	next, err := m.Provision(context.Background(), ownerA, spec)
+	if err != nil {
+		t.Fatalf("after release: %v", err)
+	}
+	if next.EnvID == first.EnvID || world.Creates() != 2 {
+		t.Fatalf("after release got %s (first %s), creates %d", next.EnvID, first.EnvID, world.Creates())
+	}
+}
+
 // Gate: concurrent identical provisioning → one op, one resource.
 func TestConcurrentIdenticalProvisionOneResource(t *testing.T) {
 	world := envtestfake.NewWorld()
