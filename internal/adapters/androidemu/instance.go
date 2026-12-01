@@ -156,7 +156,7 @@ func (i *Instance) EnsureComponent(ctx context.Context, name string) error {
 func (i *Instance) Save(ctx context.Context, op adapter.OpContext, name string) error {
 	if !i.writable {
 		return withHint(fmt.Errorf("snapshot save is disabled on read-only multi-instance boots"),
-			"provision with params {\"avd.writable\": \"true\"} when you need new named snapshots (loading and clean-reset work on read-only boots)")
+			"provision with params {\"avd.writable\": \"true\"} for snapshots: the emulator refuses both saving and loading one on a -read-only boot")
 	}
 	_, err := i.ad.emu(ctx, i.serial, "avd snapshot save "+name)
 	return err
