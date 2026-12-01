@@ -205,6 +205,26 @@ func (m *Manager) driveReleaseInner(ctx context.Context, envID string, op store.
 	op.Phase = "verify"
 	_ = m.store.UpdateOperation(op, m.now())
 	obs, oerr := ad.Observe(ctx, oc, refOf(e))
+	// A destroyed resource can take a moment to go (an emulator exits
+	// seconds after it is killed): it is observed again until it has, or
+	// the settle time is up.
+	if disp != adapter.Disconnect {
+		settle := time.NewTimer(m.cfg.DestroySettle)
+		defer settle.Stop()
+		for oerr == nil && obs.Presence == adapter.Present {
+			select {
+			case <-ctx.Done():
+				oerr = ctx.Err()
+			case <-settle.C:
+				oerr = errSettled
+			case <-time.After(500 * time.Millisecond):
+				obs, oerr = ad.Observe(ctx, oc, refOf(e))
+			}
+		}
+		if errors.Is(oerr, errSettled) {
+			oerr = nil
+		}
+	}
 	if oerr != nil {
 		return fail(fmt.Errorf("%w: verify cleanup of %s: %v", ErrBackendDown, e.ID, oerr))
 	}
@@ -232,6 +252,10 @@ func (m *Manager) driveReleaseInner(ctx context.Context, envID string, op store.
 		}
 	}
 }
+
+// errSettled ends a destroy's wait for absence: the resource is still
+// present when the settle time is up.
+var errSettled = errors.New("settle time up")
 
 // instanceFor resolves an instance for cleanup: live runtime, adapter
 // re-open from the recorded ref, or rediscovery by name.

@@ -73,6 +73,10 @@ type Config struct {
 	BackoffBase      time.Duration // 1s
 	BackoffMax       time.Duration // 30s
 	ActivityStopWait time.Duration // ack wait when stopping activities; 2s
+	// DestroySettle is how long a destroy's verification keeps observing
+	// a resource the backend still reports present (an emulator takes
+	// seconds to exit after it is killed); 20s.
+	DestroySettle time.Duration
 }
 
 // ShutdownMode selects what Close does with live environments.
@@ -177,6 +181,9 @@ func Open(ctx context.Context, c Config) (*Manager, error) {
 	}
 	if c.ReapInterval <= 0 {
 		c.ReapInterval = 2 * time.Second
+	}
+	if c.DestroySettle <= 0 {
+		c.DestroySettle = 20 * time.Second
 	}
 	if c.EventRetention <= 0 {
 		c.EventRetention = 24 * time.Hour

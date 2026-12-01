@@ -33,7 +33,7 @@ func testConfig(dir string, adapters ...adapter.Adapter) Config {
 		Dir: dir, Adapters: adapters, Profiles: testProfiles,
 		HealthInterval: 25 * time.Millisecond, ReapInterval: 20 * time.Millisecond,
 		BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond,
-		ActivityStopWait: 300 * time.Millisecond,
+		ActivityStopWait: 300 * time.Millisecond, DestroySettle: 50 * time.Millisecond,
 	}
 }
 
@@ -326,6 +326,32 @@ func TestDestroyFailureStaysPendingAndRetries(t *testing.T) {
 		e, err := m.store.GetEnv(h.EnvID)
 		return err == nil && e.Phase == envspec.StateReleased && world.Count() == 0
 	})
+}
+
+// A resource that takes a moment to go after its destroy (an emulator
+// exits seconds after it is killed) is released once it has gone, within
+// the settle time, not failed at the first look.
+func TestDestroyWaitsForASlowExit(t *testing.T) {
+	world := envtestfake.NewWorld()
+	created := envtestfake.NewCreated(world, envspec.Container)
+	cfg := testConfig(t.TempDir(), created)
+	cfg.DestroySettle = 5 * time.Second
+	m := openMgr(t, cfg)
+	h, err := m.Provision(context.Background(), ownerA, envspec.Spec{Profile: "fake"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created.Script.Set(func(s *envtestfake.Script) { s.LeavesPresent = true })
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		world.Vanish(adapter.NameFor(h.EnvID))
+	}()
+	if err := m.Release(context.Background(), h.EnvID); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if e, _ := m.store.GetEnv(h.EnvID); e.Phase != envspec.StateReleased {
+		t.Fatalf("phase = %s, want released", e.Phase)
+	}
 }
 
 // Destroy that claims success but leaves the resource: verification
