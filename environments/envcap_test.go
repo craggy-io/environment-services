@@ -83,11 +83,13 @@ func TestEnvCapOverRealManager(t *testing.T) {
 	if pin["pin"] == "" || pin["running"] != true {
 		t.Fatalf("signals.pin = %v", pin)
 	}
-	invoke("signals.unpin", map[string]any{"pin": pin["pin"]})
-
+	// Re-pinning and releasing the env must prune pins for that env automatically.
 	rel := invoke("env.release", map[string]any{"env": envID})
 	relOp, _ := rel["operation_id"].(string)
 	if !strings.HasPrefix(relOp, "op_") || relOp == provOp {
 		t.Fatalf("release operation_id = %q, want its own durable op (provision was %q)", relOp, provOp)
+	}
+	if _, err := reg.Invoke(ctx, "signals.unpin", []byte(`{"pin":"`+pin["pin"].(string)+`"}`)); err == nil {
+		t.Fatalf("pin %v survived ReleaseEnv instead of being pruned", pin["pin"])
 	}
 }

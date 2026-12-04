@@ -3,8 +3,6 @@ package environments
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -148,6 +146,7 @@ func (d *EnvCapDeps) ReleaseEnv(ctx context.Context, id string) (envcap.EnvResul
 	if err := d.m.core.Release(ctx, id); err != nil {
 		return envcap.EnvResult{}, xlate(err)
 	}
+	d.prunePins(id)
 	opID, err := d.latestOp(id, store.OpRelease)
 	if err != nil {
 		return envcap.EnvResult{}, err
@@ -231,9 +230,29 @@ type pinEntry struct {
 	unpin func()
 }
 
+type pinCall struct {
+	done chan struct{}
+	rec  envcap.PinRecord
+	err  error
+}
+
 func pinKey(envID, stream string, params json.RawMessage) string {
-	sum := sha256.Sum256(params)
-	return envID + "\x00" + stream + "\x00" + hex.EncodeToString(sum[:8])
+	return envID + "\x00" + stream + "\x00" + signalcore.ParamsDigest(params)
+}
+
+func (d *EnvCapDeps) prunePins(envID string) {
+	d.mu.Lock()
+	var unpins []func()
+	for pid, e := range d.pins {
+		if e.rec.Env == envID {
+			delete(d.pins, pid)
+			unpins = append(unpins, e.unpin)
+		}
+	}
+	d.mu.Unlock()
+	for _, fn := range unpins {
+		fn()
+	}
 }
 
 // PinStream starts (or joins) the durable collector activity for
@@ -244,21 +263,49 @@ func pinKey(envID, stream string, params json.RawMessage) string {
 func (d *EnvCapDeps) PinStream(ctx context.Context, ownerID, envID, stream string, params json.RawMessage) (envcap.PinRecord, error) {
 	key := pinKey(envID, stream, params)
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	for _, e := range d.pins {
 		if pinKey(e.rec.Env, e.rec.Stream, e.rec.Params) == key {
-			return e.rec, nil
+			rec := e.rec
+			d.mu.Unlock()
+			return rec, nil
 		}
 	}
+	if call, ok := d.pinInflight[key]; ok {
+		d.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.rec, call.err
+		case <-ctx.Done():
+			return envcap.PinRecord{}, ctx.Err()
+		}
+	}
+	call := &pinCall{done: make(chan struct{})}
+	if d.pinInflight == nil {
+		d.pinInflight = map[string]*pinCall{}
+	}
+	d.pinInflight[key] = call
+	d.mu.Unlock()
+
 	unpin, err := d.m.core.PinCollector(ctx, envID, stream, params, false)
 	if err != nil {
-		return envcap.PinRecord{}, xlate(err)
+		xerr := xlate(err)
+		d.mu.Lock()
+		delete(d.pinInflight, key)
+		d.mu.Unlock()
+		call.err = xerr
+		close(call.done)
+		return envcap.PinRecord{}, xerr
 	}
 	rec := envcap.PinRecord{
 		ID: envspec.NewID("pin_"), Env: envID, Stream: stream,
 		Params: append(json.RawMessage(nil), params...), Owner: ownerID, Since: time.Now(),
 	}
+	d.mu.Lock()
 	d.pins[rec.ID] = &pinEntry{rec: rec, unpin: unpin}
+	delete(d.pinInflight, key)
+	d.mu.Unlock()
+	call.rec = rec
+	close(call.done)
 	return rec, nil
 }
 
@@ -321,8 +368,10 @@ func (d *EnvCapDeps) Streams(envID string) []envcap.StreamInfo {
 		order = append(order, def.Name)
 		return si
 	}
-	for _, def := range d.m.hub.Streams() {
-		put(def)
+	if envID == "" {
+		for _, def := range d.m.hub.Streams() {
+			put(def)
+		}
 	}
 	collect := func(id string, detailed bool) {
 		h, err := d.m.core.Get(id)

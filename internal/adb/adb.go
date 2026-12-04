@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,22 +32,64 @@ type Device struct {
 type Client struct {
 	Addr    string // default 127.0.0.1:5037
 	Timeout time.Duration
+	// ADBBin optionally locates the adb executable so StartServer can
+	// bring the daemon back after KillServer or when port 5037 is down.
+	ADBBin string
+
+	startMu sync.Mutex
 }
 
 // New builds a client for the local adb server.
 func New() *Client { return &Client{Addr: "127.0.0.1:5037", Timeout: 15 * time.Second} }
+
+func (c *Client) opTimeout() time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return 15 * time.Second
+}
+
+// bindConn enforces both ctx cancellation and the tighter of ctx's
+// deadline and fallback (when fallback > 0) on conn. Always defer the
+// returned stop function before closing conn.
+func bindConn(ctx context.Context, conn net.Conn, fallback time.Duration) func() bool {
+	var deadline time.Time
+	if fallback > 0 {
+		deadline = time.Now().Add(fallback)
+	}
+	if d, ok := ctx.Deadline(); ok && (deadline.IsZero() || d.Before(deadline)) {
+		deadline = d
+	}
+	if !deadline.IsZero() {
+		_ = conn.SetDeadline(deadline)
+	}
+	return context.AfterFunc(ctx, func() { _ = conn.Close() })
+}
+
+// clearHandshakeDeadline lifts a per-handshake timeout once a streaming
+// session begins, preserving any caller ctx deadline.
+func clearHandshakeDeadline(ctx context.Context, conn net.Conn) {
+	if d, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(d)
+	} else {
+		_ = conn.SetDeadline(time.Time{})
+	}
+}
 
 func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	addr := c.Addr
 	if addr == "" {
 		addr = "127.0.0.1:5037"
 	}
-	d := net.Dialer{Timeout: c.Timeout}
+	d := net.Dialer{Timeout: c.opTimeout()}
 	return d.DialContext(ctx, "tcp", addr)
 }
 
 // request sends a length-prefixed service string and checks OKAY/FAIL.
 func request(conn net.Conn, service string) error {
+	if len(service) > 0xffff {
+		return fmt.Errorf("adb: service request too long (%d bytes)", len(service))
+	}
 	if _, err := fmt.Fprintf(conn, "%04x%s", len(service), service); err != nil {
 		return err
 	}
@@ -74,12 +117,12 @@ func readLengthPrefixed(conn net.Conn) (string, error) {
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
 		return "", err
 	}
-	var n int
-	if _, err := fmt.Sscanf(string(lenBuf[:]), "%04x", &n); err != nil {
+	n, err := strconv.ParseUint(string(lenBuf[:]), 16, 16)
+	if err != nil {
 		return "", fmt.Errorf("adb: bad length %q", lenBuf)
 	}
 	buf := make([]byte, n)
-	_, err := io.ReadFull(conn, buf)
+	_, err = io.ReadFull(conn, buf)
 	return string(buf), err
 }
 
@@ -89,6 +132,8 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	stop := bindConn(ctx, conn, c.opTimeout())
+	defer stop()
 	defer conn.Close()
 	if err := request(conn, "host:version"); err != nil {
 		return "", err
@@ -102,6 +147,8 @@ func (c *Client) Devices(ctx context.Context) ([]Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	stop := bindConn(ctx, conn, c.opTimeout())
+	defer stop()
 	defer conn.Close()
 	if err := request(conn, "host:devices"); err != nil {
 		return nil, err
@@ -121,17 +168,66 @@ func (c *Client) Devices(ctx context.Context) ([]Device, error) {
 	return out, nil
 }
 
-// KillServer asks the adb server to exit (host:kill). Used by the adb
-// component repair when every device is offline.
+// KillServer asks the adb server to exit (host:kill).
 func (c *Client) KillServer(ctx context.Context) error {
 	conn, err := c.dial(ctx)
 	if err != nil {
 		return err
 	}
+	stop := bindConn(ctx, conn, c.opTimeout())
+	defer stop()
 	defer conn.Close()
 	// host:kill closes without an OKAY.
 	_, err = fmt.Fprintf(conn, "%04xhost:kill", len("host:kill"))
 	return err
+}
+
+// StartServer ensures the local adb server is running by executing
+// `adb start-server` (using ADBBin or "adb" on PATH).
+func (c *Client) StartServer(ctx context.Context) error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	bin := c.ADBBin
+	if bin == "" {
+		var err error
+		bin, err = osexec.LookPath("adb")
+		if err != nil {
+			return fmt.Errorf("adb start-server: adb binary not found: %w", err)
+		}
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := osexec.CommandContext(runCtx, bin, "start-server").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("adb start-server: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ReconnectSerial asks the adb server to reconnect one device transport
+// without disrupting other devices on the host.
+func (c *Client) ReconnectSerial(ctx context.Context, serial string) error {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+	stop := bindConn(ctx, conn, c.opTimeout())
+	defer stop()
+	defer conn.Close()
+	return request(conn, "host-serial:"+serial+":reconnect")
+}
+
+// ReconnectOffline asks the adb server to reset all offline device
+// transports without killing the server.
+func (c *Client) ReconnectOffline(ctx context.Context) error {
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+	stop := bindConn(ctx, conn, c.opTimeout())
+	defer stop()
+	defer conn.Close()
+	return request(conn, "host:reconnect-offline")
 }
 
 func (c *Client) transport(ctx context.Context, serial string) (net.Conn, error) {
@@ -139,7 +235,10 @@ func (c *Client) transport(ctx context.Context, serial string) (net.Conn, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := request(conn, "host:transport:"+serial); err != nil {
+	stop := bindConn(ctx, conn, c.opTimeout())
+	err = request(conn, "host:transport:"+serial)
+	stop()
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -183,6 +282,7 @@ func (p *ShellProc) Kill() error { return p.conn.Close() }
 type frameWriter struct {
 	conn net.Conn
 	mu   sync.Mutex
+	buf  []byte
 }
 
 func (w *frameWriter) Write(p []byte) (int, error) {
@@ -194,13 +294,15 @@ func (w *frameWriter) Write(p []byte) (int, error) {
 		if len(chunk) > maxFrameChunk {
 			chunk = chunk[:maxFrameChunk]
 		}
-		hdr := make([]byte, 5)
-		hdr[0] = frameStdin
-		binary.LittleEndian.PutUint32(hdr[1:], uint32(len(chunk)))
-		if _, err := w.conn.Write(hdr); err != nil {
-			return total, err
+		need := 5 + len(chunk)
+		if cap(w.buf) < need {
+			w.buf = make([]byte, need)
 		}
-		if _, err := w.conn.Write(chunk); err != nil {
+		frame := w.buf[:need]
+		frame[0] = frameStdin
+		binary.LittleEndian.PutUint32(frame[1:5], uint32(len(chunk)))
+		copy(frame[5:], chunk)
+		if _, err := w.conn.Write(frame); err != nil {
 			return total, err
 		}
 		total += len(chunk)
@@ -212,8 +314,9 @@ func (w *frameWriter) Write(p []byte) (int, error) {
 func (w *frameWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	hdr := []byte{frameCloseIn, 0, 0, 0, 0}
-	_, err := w.conn.Write(hdr)
+	var hdr [5]byte
+	hdr[0] = frameCloseIn
+	_, err := w.conn.Write(hdr[:])
 	return err
 }
 
@@ -224,10 +327,15 @@ func (c *Client) Shell(ctx context.Context, serial, cmd string) (*ShellProc, err
 	if err != nil {
 		return nil, err
 	}
-	if err := request(conn, "shell,v2,TERM=dumb:"+cmd); err != nil {
+	stopHandshake := bindConn(ctx, conn, c.opTimeout())
+	err = request(conn, "shell,v2,TERM=dumb:"+cmd)
+	stopHandshake()
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
+	clearHandshakeDeadline(ctx, conn)
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	outR, outW := io.Pipe()
 	errR, errW := io.Pipe()
 	p := &ShellProc{Stdout: outR, Stderr: errR, Stdin: &frameWriter{conn: conn},
@@ -236,11 +344,17 @@ func (c *Client) Shell(ctx context.Context, serial, cmd string) (*ShellProc, err
 		defer close(p.done)
 		defer outW.Close()
 		defer errW.Close()
-		br := bufio.NewReader(conn)
-		hdr := make([]byte, 5)
+		defer conn.Close()
+		defer stopCancel()
+		br := bufio.NewReaderSize(conn, 64<<10)
+		var hdr [5]byte
 		for {
-			if _, err := io.ReadFull(br, hdr); err != nil {
-				if err != io.EOF && err != io.ErrUnexpectedEOF {
+			if _, err := io.ReadFull(br, hdr[:]); err != nil {
+				if ctx.Err() != nil {
+					p.err = ctx.Err()
+				} else if err == io.EOF {
+					p.err = io.ErrUnexpectedEOF
+				} else {
 					p.err = err
 				}
 				return
@@ -259,21 +373,26 @@ func (c *Client) Shell(ctx context.Context, serial, cmd string) (*ShellProc, err
 					return
 				}
 			case frameExit:
-				b := make([]byte, n)
-				if _, err := io.ReadFull(br, b); err == nil && len(b) > 0 {
-					p.exit = int(b[0])
+				if n > 64 {
+					p.err = fmt.Errorf("adb: oversized exit frame (%d bytes)", n)
+					return
+				}
+				var exitBuf [64]byte
+				if _, err := io.ReadFull(br, exitBuf[:n]); err != nil {
+					p.err = err
+					return
+				}
+				if n > 0 {
+					p.exit = int(exitBuf[0])
 				}
 				return
 			default:
 				if _, err := io.CopyN(io.Discard, br, int64(n)); err != nil {
+					p.err = err
 					return
 				}
 			}
 		}
-	}()
-	go func() {
-		<-ctx.Done()
-		conn.Close()
 	}()
 	return p, nil
 }
@@ -285,10 +404,14 @@ func (c *Client) ShellLegacy(ctx context.Context, serial, cmd string, stdin io.R
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := request(conn, "shell:"+cmd); err != nil {
+	stopHandshake := bindConn(ctx, conn, c.opTimeout())
+	err = request(conn, "shell:"+cmd)
+	stopHandshake()
+	if err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
+	clearHandshakeDeadline(ctx, conn)
 	if stdin != nil {
 		go func() {
 			_, _ = io.Copy(conn, stdin)
@@ -297,24 +420,31 @@ func (c *Client) ShellLegacy(ctx context.Context, serial, cmd string, stdin io.R
 			}
 		}()
 	}
-	done := make(chan struct{})
-	go func() { <-ctx.Done(); conn.Close() }()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	closer := &connCloser{Conn: conn, stop: stopCancel}
 	wait := func() (int, error) {
 		// Reading to EOF is completion; exit code unknown in v1.
 		return 0, nil
 	}
-	return struct {
-		io.Reader
-		io.Closer
-	}{conn, connCloser{conn, done}}, wait, nil
+	return closer, wait, nil
 }
 
 type connCloser struct {
 	net.Conn
-	done chan struct{}
+	stop func() bool
+	once sync.Once
+	err  error
 }
 
-func (c connCloser) Close() error { return c.Conn.Close() }
+func (c *connCloser) Close() error {
+	c.once.Do(func() {
+		if c.stop != nil {
+			c.stop()
+		}
+		c.err = c.Conn.Close()
+	})
+	return c.err
+}
 
 // ExecOut opens an exec: raw stream (binary-safe; stderr merged to the
 // log). Used for screencap and tar.
@@ -323,10 +453,14 @@ func (c *Client) ExecOut(ctx context.Context, serial, cmd string, stdin io.Reade
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := request(conn, "exec:"+cmd); err != nil {
+	stopHandshake := bindConn(ctx, conn, c.opTimeout())
+	err = request(conn, "exec:"+cmd)
+	stopHandshake()
+	if err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
+	clearHandshakeDeadline(ctx, conn)
 	if stdin != nil {
 		go func() {
 			_, _ = io.Copy(conn, stdin)
@@ -335,8 +469,9 @@ func (c *Client) ExecOut(ctx context.Context, serial, cmd string, stdin io.Reade
 			}
 		}()
 	}
-	go func() { <-ctx.Done(); conn.Close() }()
-	return conn, func() error { return conn.Close() }, nil
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	closer := &connCloser{Conn: conn, stop: stopCancel}
+	return closer, closer.Close, nil
 }
 
 // Forward sets up a host→device TCP forward (host-serial:…:forward).
@@ -347,15 +482,9 @@ func (c *Client) Forward(ctx context.Context, serial string, localPort, remotePo
 	if err != nil {
 		return 0, err
 	}
+	stop := bindConn(ctx, conn, c.opTimeout())
+	defer stop()
 	defer conn.Close()
-	deadline := time.Now().Add(c.Timeout)
-	if c.Timeout <= 0 {
-		deadline = time.Now().Add(15 * time.Second)
-	}
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
 	local := fmt.Sprintf("tcp:%d", localPort)
 	if remotePort == 0 {
 		if err := request(conn, fmt.Sprintf("host-serial:%s:killforward:%s", serial, local)); err != nil {
@@ -390,12 +519,16 @@ func (c *Client) Root(ctx context.Context, serial string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	stop := bindConn(ctx, conn, 10*time.Second)
+	defer stop()
 	defer conn.Close()
 	if err := request(conn, "root:"); err != nil {
 		return "", err
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	b, _ := io.ReadAll(conn)
+	b, err := io.ReadAll(conn)
+	if err != nil && len(b) == 0 {
+		return "", err
+	}
 	return string(b), nil
 }
 
@@ -409,6 +542,20 @@ type KOError struct{ Message string }
 
 func (e *KOError) Error() string { return "adb: emulator console: " + e.Message }
 
+func isConsoleOK(trimmed string) bool {
+	return trimmed == "OK" || strings.HasPrefix(trimmed, "OK:") || strings.HasPrefix(trimmed, "OK ")
+}
+
+func consoleKO(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "KO") {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 func (c *Client) Emu(ctx context.Context, serial, cmd string) (string, error) {
 	if strings.HasPrefix(serial, "emulator-") {
 		out, err := c.emuConsole(ctx, serial, cmd)
@@ -416,7 +563,7 @@ func (c *Client) Emu(ctx context.Context, serial, cmd string) (string, error) {
 			return out, nil
 		}
 		var ko *KOError
-		if errors.As(err, &ko) {
+		if errors.As(err, &ko) || ctx.Err() != nil {
 			return out, err
 		}
 	}
@@ -424,13 +571,21 @@ func (c *Client) Emu(ctx context.Context, serial, cmd string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	stop := bindConn(ctx, conn, 120*time.Second)
+	defer stop()
 	defer conn.Close()
 	if err := request(conn, "emu:"+cmd); err != nil {
 		return "", err
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
-	b, _ := io.ReadAll(conn)
-	return string(b), nil
+	b, err := io.ReadAll(conn)
+	out := string(b)
+	if ko := consoleKO(out); ko != "" {
+		return out, &KOError{Message: ko}
+	}
+	if err != nil && len(b) == 0 {
+		return "", err
+	}
+	return out, nil
 }
 
 // emuConsole runs one console command over TCP with the auth handshake.
@@ -441,28 +596,29 @@ func (c *Client) emuConsole(ctx context.Context, serial, cmd string) (string, er
 	if err != nil {
 		return "", err
 	}
+	stop := bindConn(ctx, conn, 180*time.Second)
+	defer stop()
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(180 * time.Second))
 	br := bufio.NewReader(conn)
 	// The console greeting itself ends with an "OK" line; drain it first,
 	// then authenticate and drain the auth reply's OK. (Consuming only one
 	// OK leaves the auth reply buffered and every command reads it as an
 	// empty success.)
 	readUntilOK := func() error {
-		for i := 0; i < 16; i++ {
+		for i := 0; i < 32; i++ {
 			line, err := br.ReadString('\n')
 			if err != nil {
 				return err
 			}
 			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "OK") {
+			if isConsoleOK(trimmed) {
 				return nil
 			}
 			if strings.HasPrefix(trimmed, "KO") {
 				return &KOError{Message: trimmed}
 			}
 		}
-		return nil
+		return fmt.Errorf("adb: emulator console greeting did not end with OK")
 	}
 	if token := consoleAuthToken(); token != "" {
 		if err := readUntilOK(); err != nil {
@@ -475,10 +631,18 @@ func (c *Client) emuConsole(ctx context.Context, serial, cmd string) (string, er
 			return "", err
 		}
 	} else {
-		// No token file: drain the greeting best-effort.
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		_, _ = br.ReadString('\n')
-		_ = conn.SetReadDeadline(time.Now().Add(180 * time.Second))
+		// No token file: drain the full greeting ending in OK with a short bound.
+		shortDeadline := time.Now().Add(2 * time.Second)
+		if d, ok := ctx.Deadline(); ok && d.Before(shortDeadline) {
+			shortDeadline = d
+		}
+		_ = conn.SetReadDeadline(shortDeadline)
+		_ = readUntilOK()
+		fullDeadline := time.Now().Add(180 * time.Second)
+		if d, ok := ctx.Deadline(); ok && d.Before(fullDeadline) {
+			fullDeadline = d
+		}
+		_ = conn.SetReadDeadline(fullDeadline)
 	}
 	if _, err := fmt.Fprintf(conn, "%s\r\n", cmd); err != nil {
 		return "", err
@@ -488,20 +652,20 @@ func (c *Client) emuConsole(ctx context.Context, serial, cmd string) (string, er
 		line, err := br.ReadString('\n')
 		out.WriteString(line)
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "OK" {
+		if isConsoleOK(trimmed) {
 			return out.String(), nil
 		}
 		if strings.HasPrefix(trimmed, "KO") {
 			return out.String(), &KOError{Message: trimmed}
 		}
 		if err != nil {
-			if out.Len() > 0 {
-				return out.String(), nil
+			if ctx.Err() != nil {
+				return out.String(), ctx.Err()
 			}
-			return "", err
+			return out.String(), err
 		}
 	}
-	return out.String(), nil
+	return out.String(), fmt.Errorf("adb: emulator console reply for %q exceeded line limit", cmd)
 }
 
 // consoleAuthToken reads the emulator console auth token.
@@ -529,6 +693,7 @@ func (c *Client) Run(ctx context.Context, serial, cmd string) (string, int, erro
 	if err != nil {
 		return "", -1, err
 	}
+	_ = p.Stdin.Close()
 	var outBuf, errBuf strings.Builder
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(&outBuf, p.Stdout); done <- struct{}{} }()

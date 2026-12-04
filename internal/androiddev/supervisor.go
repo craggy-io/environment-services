@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,10 +59,12 @@ type SupervisorHooks struct {
 }
 
 type compState struct {
+	repairMu    sync.Mutex // serializes RepairNow per component
 	status      envspec.ComponentState
 	attempts    []time.Time // repair attempt times within the window
 	consecFails int         // consecutive probe failures (debounce)
 	lastErr     string
+	lastCapID   string
 	// suspect correlation: package → recent failure-after-start times
 	suspectPkg  string
 	failNearPkg map[string][]time.Time
@@ -103,6 +106,8 @@ func newSupervisor(hooks SupervisorHooks) *Supervisor {
 
 // SetLimits overrides the repair budget (RepairPolicy).
 func (s *Supervisor) SetLimits(maxAttempts int, window time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if maxAttempts > 0 {
 		s.maxTries = maxAttempts
 	}
@@ -249,7 +254,8 @@ func (s *Supervisor) Check(ctx context.Context, name string) (envspec.Condition,
 }
 
 // CaptureBeforeRepair records evidence for a pending repair (core's
-// Probe.BeforeRepair). Its result is cited on the transition.
+// Probe.BeforeRepair). Its result is saved on the component and returned
+// so RepairNow can cite it without an unsynchronised closure variable.
 func (s *Supervisor) CaptureBeforeRepair(name string) string {
 	_, st, ok := s.component(name)
 	if !ok || s.hooks.Capture == nil {
@@ -262,7 +268,28 @@ func (s *Supervisor) CaptureBeforeRepair(name string) string {
 	if s.Foreground != nil {
 		pkg = s.Foreground()
 	}
-	return s.hooks.Capture(FailureInfo{Component: name, Error: lastErr, Package: pkg})
+	id := s.hooks.Capture(FailureInfo{Component: name, Error: lastErr, Package: pkg})
+	s.mu.Lock()
+	st.lastCapID = id
+	s.mu.Unlock()
+	return id
+}
+
+// TakeCaptureID consumes and returns the last capture ID recorded for name.
+func (s *Supervisor) TakeCaptureID(name string) string {
+	_, st, ok := s.component(name)
+	if !ok {
+		return ""
+	}
+	s.mu.Lock()
+	id := st.lastCapID
+	st.lastCapID = ""
+	s.mu.Unlock()
+	return id
+}
+
+func isSystemBackgroundPkg(pkg string) bool {
+	return strings.HasPrefix(pkg, "com.android.") || strings.HasPrefix(pkg, "com.google.android.")
 }
 
 // RepairNow runs one component's repair path: suspect correlation,
@@ -278,6 +305,9 @@ func (s *Supervisor) RepairNow(ctx context.Context, name, captureID string) erro
 	if allowed, reason := s.mutationAllowed(); !allowed {
 		return fmt.Errorf("%w: %s repair held: %s", ErrHeld, name, reason)
 	}
+	st.repairMu.Lock()
+	defer st.repairMu.Unlock()
+
 	s.mu.Lock()
 	perr := st.lastErr
 	if st.status.State == adapter.ComponentSuspect {
@@ -301,19 +331,24 @@ func (s *Supervisor) RepairNow(ctx context.Context, name, captureID string) erro
 		pkg = s.Foreground()
 	}
 	// Correlate: failures within 10s of the same package starting,
-	// twice, becomes suspect and repairs stop for that package.
+	// twice (distinct start events), becomes suspect and repairs stop.
 	if s.PackageStarts != nil && name == "frida" {
 		for p, started := range s.PackageStarts() {
+			if isSystemBackgroundPkg(p) && p != pkg {
+				continue
+			}
 			if gap := now.Sub(started); gap >= 0 && gap <= 10*time.Second {
 				s.mu.Lock()
-				st.failNearPkg[p] = append(st.failNearPkg[p], now)
-				recent := 0
+				// Prune entries older than 10 minutes before appending.
+				recentTimes := st.failNearPkg[p][:0]
 				for _, t := range st.failNearPkg[p] {
 					if now.Sub(t) < 10*time.Minute {
-						recent++
+						recentTimes = append(recentTimes, t)
 					}
 				}
-				if recent >= 2 {
+				recentTimes = append(recentTimes, now)
+				st.failNearPkg[p] = recentTimes
+				if len(recentTimes) >= 2 {
 					st.suspectPkg = p
 					s.setState(name, adapter.ComponentChange{To: adapter.ComponentSuspect, Reason: ReasonDiesOnStart,
 						Error: perr, Capture: captureID, Package: p})
@@ -365,13 +400,20 @@ func (s *Supervisor) RepairNow(ctx context.Context, name, captureID string) erro
 // Ensure probes a component before a dependent operation and repairs
 // it first when broken, so agents don't debug frida-server. It is
 // immediate (no debounce) and passes the same capture-before-repair
-// and mutation-policy gates as the core-driven path. A degraded or
-// suspect component fails fast; an unmanaged name is a no-op.
+// and mutation-policy gates as the core-driven path. A suspect
+// component fails fast; an unmanaged name is a no-op.
 func (s *Supervisor) Ensure(ctx context.Context, name string) error {
 	c, st, ok := s.component(name)
 	if !ok {
 		return nil
 	}
+	s.mu.Lock()
+	if st.status.State == adapter.ComponentSuspect {
+		pkg := st.suspectPkg
+		s.mu.Unlock()
+		return fmt.Errorf("%s keeps getting killed near package %s (possible anti-tamper); not repairing so the evidence survives", name, pkg)
+	}
+	s.mu.Unlock()
 	if err := c.Probe(ctx); err == nil {
 		s.mu.Lock()
 		st.consecFails = 0

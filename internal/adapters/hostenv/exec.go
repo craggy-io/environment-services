@@ -1,16 +1,17 @@
 package hostenv
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/craggy-io/environment-services/envspec"
 	"github.com/craggy-io/environment-services/internal/adapter"
@@ -63,12 +64,36 @@ func hostEnvAllowed(k string) bool {
 	return strings.HasSuffix(k, "_HOME")
 }
 
+func normEnvKey(k string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(k)
+	}
+	return k
+}
+
+type envEntry struct {
+	key string
+	val string
+}
+
 func (i *Instance) buildEnv(c adapter.ExecCmd) []string {
-	envmap := map[string]string{}
+	envmap := map[string]envEntry{}
+	setEnv := func(k, v string) {
+		nk := normEnvKey(k)
+		envmap[nk] = envEntry{key: k, val: v}
+	}
+	expand := func(s string) string {
+		return os.Expand(s, func(name string) string {
+			if e, ok := envmap[normEnvKey(name)]; ok {
+				return e.val
+			}
+			return ""
+		})
+	}
 	for _, kv := range os.Environ() {
 		k, v, _ := strings.Cut(kv, "=")
 		if hostEnvAllowed(strings.ToUpper(k)) {
-			envmap[strings.ToUpper(k)] = v
+			setEnv(k, v)
 		}
 	}
 	var extra map[string]string
@@ -76,27 +101,36 @@ func (i *Instance) buildEnv(c adapter.ExecCmd) []string {
 	if i.spec.Host != nil {
 		extra = i.spec.Host.Env
 		for _, p := range i.spec.Host.Path {
-			pathPrepend = append(pathPrepend, os.ExpandEnv(p))
+			pathPrepend = append(pathPrepend, expand(p))
 		}
 	}
 	for k, v := range extra {
-		envmap[strings.ToUpper(k)] = os.ExpandEnv(v)
+		setEnv(k, expand(v))
 	}
 	i.mu.Lock()
 	for k, v := range i.credEnv {
-		envmap[strings.ToUpper(k)] = v
+		setEnv(k, v)
 	}
 	i.mu.Unlock()
 	for k, v := range c.Env {
-		envmap[strings.ToUpper(k)] = v
+		setEnv(k, v)
 	}
 	if len(pathPrepend) > 0 {
-		envmap["PATH"] = strings.Join(pathPrepend, string(os.PathListSeparator)) +
-			string(os.PathListSeparator) + envmap["PATH"]
+		pk := normEnvKey("PATH")
+		cur, exists := envmap[pk]
+		keyName := "PATH"
+		if exists && cur.key != "" {
+			keyName = cur.key
+		}
+		joined := strings.Join(pathPrepend, string(os.PathListSeparator))
+		if cur.val != "" {
+			joined = joined + string(os.PathListSeparator) + cur.val
+		}
+		envmap[pk] = envEntry{key: keyName, val: joined}
 	}
 	out := make([]string, 0, len(envmap))
-	for k, v := range envmap {
-		out = append(out, k+"="+v)
+	for _, e := range envmap {
+		out = append(out, e.key+"="+e.val)
 	}
 	return out
 }
@@ -132,14 +166,17 @@ func executableExts(name string) []string {
 	if filepath.Ext(name) != "" {
 		return []string{""}
 	}
-	exts := []string{".exe", ".bat", ".cmd", ".com"}
+	exts := []string{".exe", ".cmd", ".bat", ".com"}
 	if v := os.Getenv("PATHEXT"); v != "" {
 		exts = nil
 		for _, e := range strings.Split(v, ";") {
-			exts = append(exts, strings.ToLower(e))
+			e = strings.ToLower(strings.TrimSpace(e))
+			if e != "" {
+				exts = append(exts, e)
+			}
 		}
 	}
-	return append([]string{""}, exts...)
+	return append(exts, "")
 }
 
 // Exec runs any command as the manager's user, in the job and
@@ -170,9 +207,12 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 	cmd.Env = environ
 	workdir := i.workspace
 	if c.Dir != "" {
-		if mapped, err := i.mapPath(c.Dir); err == nil {
-			workdir = mapped
+		mapped, err := i.mapPath(c.Dir)
+		if err != nil {
+			stop()
+			return nil, err
 		}
+		workdir = mapped
 	}
 	cmd.Dir = workdir
 	cmd.SysProcAttr = sysProcAttr()
@@ -203,17 +243,35 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 		stop()
 		return nil, err
 	}
+	pid := cmd.Process.Pid
 	_ = i.job.assign(cmd)
-	i.recordProc(cmd.Process.Pid)
+	i.recordProc(pid)
 	i.mu.Lock()
-	i.running[cmd.Process.Pid] = cmd
+	i.running[pid] = cmd
 	i.mu.Unlock()
+
+	var procMu sync.Mutex
+	exited := false
+	safeKill := func() error {
+		procMu.Lock()
+		defer procMu.Unlock()
+		if exited {
+			return nil
+		}
+		return killProcess(pid)
+	}
+	// Context cancellation kills only this process (or its process group on Unix).
+	stopCancel := context.AfterFunc(execCtx, func() { _ = safeKill() })
 
 	wait := func() (int, error) {
 		werr := cmd.Wait()
-		i.mu.Lock()
-		delete(i.running, cmd.Process.Pid)
-		i.mu.Unlock()
+		procMu.Lock()
+		exited = true
+		procMu.Unlock()
+		stopCancel()
+		ctxErr := execCtx.Err()
+		i.job.untrack(pid)
+		i.unrecordProc(pid)
 		stop()
 		code := cmd.ProcessState.ExitCode()
 		if code < 0 {
@@ -222,22 +280,15 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 		if werr != nil && cmd.ProcessState.Exited() {
 			werr = nil
 		}
+		if ctxErr != nil {
+			return code, ctxErr
+		}
 		return code, werr
 	}
-	// Context cancellation kills only this process.
-	go func() {
-		<-execCtx.Done()
-		if cmd.Process != nil && cmd.ProcessState == nil {
-			_ = killProcess(cmd.Process.Pid)
-		}
-	}()
 	p := adapter.NewProcess(stdout, stderr, stdin, wait, func(sig string) error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return killProcess(cmd.Process.Pid)
+		return safeKill()
 	})
-	p.SetPID(cmd.Process.Pid)
+	p.SetPID(pid)
 	return p, nil
 }
 
@@ -248,6 +299,20 @@ func (i *Instance) recordProc(pid int) {
 	}
 	i.mu.Lock()
 	i.procs = append(i.procs, rec)
+	i.mu.Unlock()
+	_ = i.saveState()
+}
+
+func (i *Instance) unrecordProc(pid int) {
+	i.mu.Lock()
+	delete(i.running, pid)
+	kept := i.procs[:0]
+	for _, p := range i.procs {
+		if p.PID != pid {
+			kept = append(kept, p)
+		}
+	}
+	i.procs = kept
 	i.mu.Unlock()
 	_ = i.saveState()
 }
@@ -291,6 +356,23 @@ func (s *hostRecvSink) Add(path string, mode int64, r io.Reader) error {
 	return xfer.DirSink(s.root).Add(path, mode, r)
 }
 
+type singleFileSource struct {
+	full string
+	name string
+	mode int64
+	size int64
+}
+
+func (s singleFileSource) Entries(ctx context.Context) iter.Seq2[envspec.Entry, error] {
+	return func(yield func(envspec.Entry, error) bool) {
+		yield(envspec.Entry{Path: s.name, Mode: s.mode, Size: s.size}, nil)
+	}
+}
+
+func (s singleFileSource) Open(ctx context.Context, e envspec.Entry) (io.ReadCloser, error) {
+	return os.Open(s.full)
+}
+
 func (i *Instance) GetArchive(ctx context.Context, op adapter.OpContext, src string) (io.ReadCloser, error) {
 	full, err := i.mapPath(src)
 	if err != nil {
@@ -304,17 +386,19 @@ func (i *Instance) GetArchive(ctx context.Context, op adapter.OpContext, src str
 	if fi.IsDir() {
 		source = xfer.DirSource(full)
 	} else {
-		data, err := os.ReadFile(full)
-		if err != nil {
-			return nil, err
+		source = singleFileSource{
+			full: full,
+			name: filepath.Base(full),
+			mode: 0o100000 | int64(fi.Mode().Perm()),
+			size: fi.Size(),
 		}
-		source = envspec.MemSource(map[string][]byte{filepath.Base(full): data})
 	}
-	var buf bytes.Buffer
-	if _, err := xfer.WriteTar(ctx, source, &buf, xfer.Options{}); err != nil {
-		return nil, err
-	}
-	return io.NopCloser(&buf), nil
+	pr, pw := io.Pipe()
+	go func() {
+		_, werr := xfer.WriteTar(ctx, source, pw, xfer.Options{})
+		_ = pw.CloseWithError(werr)
+	}()
+	return pr, nil
 }
 
 // Manifest computes manifests in-process (no helper needed).

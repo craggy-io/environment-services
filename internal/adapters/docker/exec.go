@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"time"
 
@@ -60,7 +61,7 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 		stop()
 		return nil, fmt.Errorf("docker: exec create: %w", engineErr(err))
 	}
-	att, err := i.ad.cli.ExecAttach(execCtx, created.ID, client.ExecAttachOptions{})
+	att, err := i.ad.cli.ExecAttach(execCtx, created.ID, client.ExecAttachOptions{TTY: c.TTY})
 	if err != nil {
 		stop()
 		return nil, fmt.Errorf("docker: exec attach: %w", engineErr(err))
@@ -73,7 +74,6 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 		}()
 	}
 	var stdout, stderr io.Reader
-	var stdin io.WriteCloser
 	demuxDone := make(chan struct{})
 	if c.TTY {
 		stdout = hijacked.Reader
@@ -89,14 +89,19 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 		}()
 		stdout, stderr = outR, errR
 	}
-	if c.Stdin == nil {
-		stdin = connWriter{&hijacked}
-	}
 	wait := func() (int, error) {
 		defer stop()
-		// Poll inspect until the exec stops running, then let the
-		// demuxer drain to EOF before closing: closing the hijack
-		// first truncates buffered output still in flight.
+		// Wait for the attached stream to drain to EOF before inspecting:
+		// on normal exit the process finishes when its stdio closes, so
+		// ExecInspect succeeds on the first call without 50ms polling.
+		if !c.TTY {
+			select {
+			case <-demuxDone:
+			case <-execCtx.Done():
+				hijacked.Close()
+				return 0, execCtx.Err()
+			}
+		}
 		for {
 			insp, err := i.ad.cli.ExecInspect(context.Background(), created.ID, client.ExecInspectOptions{})
 			if err != nil {
@@ -104,10 +109,6 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 				return 0, engineErr(err)
 			}
 			if !insp.Running {
-				select {
-				case <-demuxDone:
-				case <-time.After(10 * time.Second):
-				}
 				hijacked.Close()
 				return insp.ExitCode, nil
 			}
@@ -119,17 +120,12 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 			}
 		}
 	}
-	return adapter.NewProcess(stdout, stderr, stdin, wait, func(sig string) error {
+	return adapter.NewProcess(stdout, stderr, nil, wait, func(sig string) error {
 		// Docker exec has no signal API; best effort is closing the hijack.
 		hijacked.Close()
 		return nil
 	}), nil
 }
-
-type connWriter struct{ h *client.HijackedResponse }
-
-func (w connWriter) Write(p []byte) (int, error) { return w.h.Conn.Write(p) }
-func (w connWriter) Close() error                { return w.h.CloseWrite() }
 
 // execCapture runs a short command to completion (adapter-internal).
 func (i *Instance) execCapture(ctx context.Context, op adapter.OpContext, argv []string, user string) (stdout, stderr []byte, code int, err error) {
@@ -256,25 +252,38 @@ func (i *Instance) InjectEnv(name, value string) {
 }
 
 // InjectFile writes a tmpfs secret file under /run/secrets, mode 0400.
-func (i *Instance) InjectFile(ctx context.Context, path string, value []byte) error {
-	if !strings.HasPrefix(path, "/run/secrets/") {
-		path = "/run/secrets/" + path[strings.LastIndex(path, "/")+1:]
+func (i *Instance) InjectFile(ctx context.Context, p string, value []byte) error {
+	var clean string
+	if strings.HasPrefix(p, "/run/secrets/") {
+		clean = path.Clean(p)
+	} else {
+		if strings.Contains(p, "..") {
+			return fmt.Errorf("docker: secret path %q escapes /run/secrets", p)
+		}
+		base := path.Base(path.Clean(p))
+		if base == "" || base == "." || base == "/" || base == ".." {
+			return fmt.Errorf("docker: invalid secret path %q", p)
+		}
+		clean = "/run/secrets/" + base
+	}
+	if !strings.HasPrefix(clean, "/run/secrets/") || clean == "/run/secrets" || clean == "/run/secrets/" {
+		return fmt.Errorf("docker: secret path %q escapes /run/secrets", p)
 	}
 	// /run/secrets is a tmpfs, so the file is in no image or snapshot. The
 	// engine's copy writes to the container's layer under the mount,
 	// where nothing sees it, so the file is written from inside: the
 	// content goes in on standard input and is in no argument.
-	p, err := i.Exec(ctx, adapter.OpContext{EnvID: i.envID}, adapter.ExecCmd{
-		Argv: []string{"sh", "-c", `umask 077 && cat > "$0" && chmod 400 "$0"`, path}, User: "root", Stdin: bytes.NewReader(value)})
+	proc, err := i.Exec(ctx, adapter.OpContext{EnvID: i.envID}, adapter.ExecCmd{
+		Argv: []string{"sh", "-c", `umask 077 && cat > "$0" && chmod 400 "$0"`, clean}, User: "root", Stdin: bytes.NewReader(value)})
 	if err != nil {
 		return err
 	}
-	code, err := drainWait(p)
+	code, err := drainWait(proc)
 	switch {
 	case err != nil:
 		return err
 	case code != 0:
-		return fmt.Errorf("docker: writing %s in the container failed (exit %d)", path, code)
+		return fmt.Errorf("docker: writing %s in the container failed (exit %d)", clean, code)
 	}
 	return nil
 }

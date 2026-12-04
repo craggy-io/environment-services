@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/craggy-io/environment-services/envspec"
 )
@@ -175,4 +176,32 @@ func browserRef(t *testing.T, snapshot, label string, backend BrowserBackend) st
 	}
 	t.Fatalf("no ref for %q in %q", label, snapshot)
 	return ""
+}
+
+func TestExtractSSEResponseSkipsNotificationsAndBoundedUTF8(t *testing.T) {
+	sse := strings.Join([]string{
+		"event: message",
+		`data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}`,
+		"",
+		"event: message",
+		`data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}]}}`,
+		"",
+	}, "\n")
+	got, err := extractSSEResponse([]byte(sse), 2)
+	if err != nil {
+		t.Fatalf("extractSSEResponse failed: %v", err)
+	}
+	if !strings.Contains(string(got), `"id":2`) || !strings.Contains(string(got), `"ok"`) {
+		t.Fatalf("unexpected SSE payload: %s", got)
+	}
+	if _, err := extractSSEResponse([]byte("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/log\"}\n\n"), 1); err == nil {
+		t.Fatal("notification-only SSE stream must error")
+	}
+
+	// UTF-8 safe truncation must never split a multi-byte rune.
+	s := "hello 🌍 world"
+	cut := bounded(s, 8) // byte 8 lands inside the 4-byte emoji
+	if !utf8.ValidString(cut) || cut != "hello " {
+		t.Fatalf("bounded(%q, 8) = %q (valid=%v)", s, cut, utf8.ValidString(cut))
+	}
 }

@@ -6,8 +6,9 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
+	"encoding/asn1"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,9 +51,12 @@ type FridaServer struct {
 	mu sync.Mutex // serializes downloads
 }
 
-// fridaName picks a randomised on-device binary name.
+var fridaNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// fridaName picks a randomised on-device binary name. Custom names
+// are validated to prevent path traversal or shell metacharacters.
 func fridaName(o *envspec.FridaOptions, avd string) string {
-	if o != nil && o.Name != "" {
+	if o != nil && o.Name != "" && o.Name != "." && o.Name != ".." && fridaNamePattern.MatchString(o.Name) {
 		return o.Name
 	}
 	seed := int64(0)
@@ -67,12 +73,34 @@ func fridaPort(o *envspec.FridaOptions) int {
 	return 27042
 }
 
-// hostFridaVersion returns the host frida client's version, if installed:
+var (
+	hostFridaMu      sync.Mutex
+	hostFridaVer     string
+	hostFridaChecked time.Time
+)
+
+// HostFridaVersion returns the host frida client's version, if installed:
 // the frida command's, else the frida module's of the Python the collector
-// runs. pip --user puts the command in a Scripts folder that is often not
-// on the PATH, and with no version no frida-server was chosen, though the
-// Python the hooks run through had frida.
-func hostFridaVersion() string {
+// runs. The result is cached for 60s to avoid spawning Python on every
+// periodic health probe.
+func HostFridaVersion() string {
+	hostFridaMu.Lock()
+	if time.Since(hostFridaChecked) < time.Minute && hostFridaVer != "" {
+		v := hostFridaVer
+		hostFridaMu.Unlock()
+		return v
+	}
+	hostFridaMu.Unlock()
+
+	v := probeHostFridaVersion()
+	hostFridaMu.Lock()
+	hostFridaVer = v
+	hostFridaChecked = time.Now()
+	hostFridaMu.Unlock()
+	return v
+}
+
+func probeHostFridaVersion() string {
 	if bin, err := osexec.LookPath("frida"); err == nil {
 		if out, err := osexec.Command(bin, "--version").Output(); err == nil {
 			if v := strings.TrimSpace(string(out)); v != "" {
@@ -92,6 +120,8 @@ func hostFridaVersion() string {
 	}
 	return strings.TrimSpace(string(out))
 }
+
+func hostFridaVersion() string { return HostFridaVersion() }
 
 // fridaReleaseBase is the official Frida releases download root
 // (overridable in tests).
@@ -146,6 +176,13 @@ func (f *FridaServer) download(ctx context.Context, arch, version string) (strin
 	name := fmt.Sprintf("frida-server-%s-android-%s", version, arch)
 	dest := filepath.Join(dir, name)
 	if st, err := os.Stat(dest); err == nil && st.Size() > 0 {
+		if want, pinned := f.Checksums[name]; pinned {
+			if got, herr := fileSHA256(dest); herr != nil {
+				return "", herr
+			} else if !strings.EqualFold(got, want) {
+				return "", fmt.Errorf("cached frida-server %s: sha256 mismatch (got %s, pinned %s)", version, got, want)
+			}
+		}
 		return dest, nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -236,28 +273,39 @@ func (f *FridaServer) binary(arch, wantVersion string) (path, version string, ok
 	if err != nil {
 		return "", "", false
 	}
+	arches := []string{fridaArchName(arch)}
+	if arch != arches[0] {
+		arches = append(arches, arch)
+	}
 	if wantVersion != "" {
-		for _, pat := range []string{
-			fmt.Sprintf("frida-server-%s-android-%s*", wantVersion, arch),
-			fmt.Sprintf("frida-server-%s-android-%s*", wantVersion, fridaArchName(arch)),
-		} {
-			if m, _ := filepath.Glob(filepath.Join(dir, pat)); len(m) > 0 {
-				return m[0], wantVersion, true
+		for _, a := range arches {
+			cand := filepath.Join(dir, fmt.Sprintf("frida-server-%s-android-%s", wantVersion, a))
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Size() > 0 {
+				return cand, wantVersion, true
 			}
 		}
 		return "", "", false
 	}
-	// Any version present for this arch.
-	for _, a := range []string{arch, fridaArchName(arch)} {
-		m, _ := filepath.Glob(filepath.Join(dir, "frida-server-*-android-"+a+"*"))
-		if len(m) > 0 {
-			base := filepath.Base(m[0])
-			parts := strings.Split(base, "-")
-			ver := ""
-			if len(parts) >= 3 {
-				ver = parts[2]
+	// Any version present for this arch (exact suffix match so x86 never
+	// matches x86_64 and .xz / .part-* files are ignored).
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", "", false
+	}
+	for _, a := range arches {
+		suffix := "-android-" + a
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
 			}
-			return m[0], ver, true
+			base := ent.Name()
+			if !strings.HasPrefix(base, "frida-server-") || !strings.HasSuffix(base, suffix) {
+				continue
+			}
+			ver := strings.TrimSuffix(strings.TrimPrefix(base, "frida-server-"), suffix)
+			if ver != "" && !strings.Contains(ver, "-") {
+				return filepath.Join(dir, base), ver, true
+			}
 		}
 	}
 	return "", "", false
@@ -269,9 +317,24 @@ func fridaArchName(arch string) string {
 		return "x86_64"
 	case "arm64", "arm64-v8a":
 		return "arm64"
+	case "armeabi-v7a", "armeabi", "arm":
+		return "arm"
 	default:
 		return arch
 	}
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (d *Device) guestArch() string {
@@ -299,12 +362,16 @@ func (d *Device) probeFrida(ctx context.Context) error {
 	// pidof ONLY: a `pgrep -f` fallback self-matches, because the probing
 	// shell's own command line contains the literal daemon name (from the
 	// pidof argument) — the probe then reports a phantom daemon forever.
-	out, _, err := d.Shell(ctx, "pidof "+name)
+	out, _, err := d.Shell(ctx, "pidof "+adbQuote(name))
 	if err != nil {
 		// Transport hiccup (guest busy) is not evidence the daemon is
 		// down; one retry before declaring failure.
-		time.Sleep(time.Second)
-		out, _, err = d.Shell(ctx, "pidof "+name)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+		out, _, err = d.Shell(ctx, "pidof "+adbQuote(name))
 		if err != nil {
 			return err
 		}
@@ -349,22 +416,45 @@ func (d *Device) repairFrida(ctx context.Context) error {
 	if !ok {
 		return fs.missingError(arch, want)
 	}
-	data, err := os.ReadFile(path)
+	st, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
 	name := fridaName(o, d.nameSeed())
 	remote := "/data/local/tmp/" + name
-	if err := d.tr.SyncSend(ctx, d.cfg.Serial, remote, 0o100755, bytes.NewReader(data)); err != nil {
-		return fmt.Errorf("push frida-server: %w", err)
+	// Stop any stale daemon first so replacing the binary never hits
+	// ETXTBSY and the port is released before starting the fresh one.
+	killCmd := fmt.Sprintf("pids=$(pidof %s 2>/dev/null); if [ -n \"$pids\" ]; then kill $pids 2>/dev/null; sleep 0.2; fi", adbQuote(name))
+	_, _, _ = d.Shell(ctx, d.RootCmd(killCmd))
+
+	// Skip re-pushing the ~50 MiB binary when an identically-sized file is
+	// already in place (e.g. baked into the clean snapshot or prior repair).
+	needPush := true
+	if sizeOut, code, err := d.Shell(ctx, "stat -c %s "+adbQuote(remote)+" 2>/dev/null"); err == nil && code == 0 {
+		if n, perr := strconv.ParseInt(strings.TrimSpace(sizeOut), 10, 64); perr == nil && n == st.Size() && n > 0 {
+			needPush = false
+		}
+	}
+	if needPush {
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		serr := d.tr.SyncSend(ctx, d.cfg.Serial, remote, 0o100755, f)
+		_ = f.Close()
+		if serr != nil {
+			return fmt.Errorf("push frida-server: %w", serr)
+		}
 	}
 	port := fridaPort(o)
-	// Kill any stale daemon (ours), then start fresh, detached.
+	// Start fresh, detached. Ensure /data/local/tmp/work exists for the log
+	// (e.g. during PrepareProfile before workspace creation).
 	// setsid is load-bearing: shell-v2 sessions reap their process
 	// group when they close, which would kill a plain `&` daemon as
 	// soon as this start command returns.
-	_, _, _ = d.Shell(ctx, d.RootCmd("pkill -f "+name))
-	startCmd := fmt.Sprintf("chmod 755 %s; setsid %s -l 0.0.0.0:%d >/data/local/tmp/work/%s.log 2>&1 </dev/null &", remote, remote, port, name)
+	qRemote := adbQuote(remote)
+	qLog := adbQuote("/data/local/tmp/work/" + name + ".log")
+	startCmd := fmt.Sprintf("mkdir -p /data/local/tmp/work; chmod 755 %s; setsid %s -l 0.0.0.0:%d >%s 2>&1 </dev/null &", qRemote, qRemote, port, qLog)
 	streamCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	_, _, _ = d.Shell(streamCtx, d.RootCmd(startCmd))
 	cancel()
@@ -372,7 +462,11 @@ func (d *Device) repairFrida(ctx context.Context) error {
 	// shell session looks exactly like success until first use, so the
 	// guest log is the evidence and belongs in the error.
 	for i := 0; i < 10; i++ {
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 		if err := d.probeFrida(ctx); err == nil {
 			d.mu.Lock()
 			d.fridaOwned = true
@@ -380,15 +474,18 @@ func (d *Device) repairFrida(ctx context.Context) error {
 			return nil
 		}
 	}
-	log, _, _ := d.Shell(ctx, "cat /data/local/tmp/work/"+name+".log 2>/dev/null; ls -la /data/local/tmp/"+name+" 2>&1")
+	log, _, _ := d.Shell(ctx, "cat "+qLog+" 2>/dev/null; ls -la "+qRemote+" 2>&1")
 	return fmt.Errorf("frida-server did not stay up after start; guest says: %s", strings.TrimSpace(log))
 }
 
 // --- Proxy CA ---
 
-// caSubjectHash computes OpenSSL's old-style subject hash (what
-// Android wants for system CA file names): first 4 bytes of
-// SHA1(subject DER), little-endian hex.
+// caSubjectHash computes OpenSSL's modern -subject_hash (X509_NAME_hash),
+// which Android's Conscrypt TrustedCertificateStore uses for <hash>.0
+// filenames: first 4 bytes (little-endian hex) of SHA-1 over the
+// canonicalized RDN SET sequence (outer SEQUENCE stripped; string
+// attribute values converted to trimmed, whitespace-collapsed,
+// ASCII-lowercased UTF8String).
 func caSubjectHash(pemText string) string {
 	block, _ := pem.Decode([]byte(pemText))
 	if block == nil {
@@ -398,9 +495,92 @@ func caSubjectHash(pemText string) string {
 	if err != nil {
 		return ""
 	}
-	sum := sha1.Sum(cert.RawSubject)
+	canon, err := canonicalSubjectDER(cert.RawSubject)
+	if err != nil {
+		return ""
+	}
+	sum := sha1.Sum(canon)
 	v := binary.LittleEndian.Uint32(sum[:4])
 	return fmt.Sprintf("%08x", v)
+}
+
+type rawATV struct {
+	Type  asn1.ObjectIdentifier
+	Value asn1.RawValue
+}
+
+func canonicalSubjectDER(rawSubject []byte) ([]byte, error) {
+	var seq asn1.RawValue
+	rest, err := asn1.Unmarshal(rawSubject, &seq)
+	if err != nil || len(rest) > 0 || seq.Class != asn1.ClassUniversal || seq.Tag != asn1.TagSequence || !seq.IsCompound {
+		return nil, fmt.Errorf("invalid subject DER")
+	}
+	var out bytes.Buffer
+	rdns := seq.Bytes
+	for len(rdns) > 0 {
+		var rdn asn1.RawValue
+		rdns, err = asn1.Unmarshal(rdns, &rdn)
+		if err != nil {
+			return nil, err
+		}
+		var atvs []rawATV
+		inner := rdn.Bytes
+		for len(inner) > 0 {
+			var atv rawATV
+			inner, err = asn1.Unmarshal(inner, &atv)
+			if err != nil {
+				return nil, err
+			}
+			atv.Value = canonicalizeASN1Value(atv.Value)
+			atvs = append(atvs, atv)
+		}
+		enc, err := asn1.MarshalWithParams(atvs, "set")
+		if err != nil {
+			return nil, err
+		}
+		out.Write(enc)
+	}
+	return out.Bytes(), nil
+}
+
+func canonicalizeASN1Value(v asn1.RawValue) asn1.RawValue {
+	if v.Class != asn1.ClassUniversal || v.IsCompound {
+		return v
+	}
+	switch v.Tag {
+	case asn1.TagUTF8String, asn1.TagPrintableString, asn1.TagT61String, asn1.TagIA5String, asn1.TagGeneralString, 26 /* VisibleString */, asn1.TagBMPString:
+		var s string
+		if _, err := asn1.Unmarshal(v.FullBytes, &s); err != nil {
+			s = string(v.Bytes)
+		}
+		canon := canonicalizeX509String(s)
+		return asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagUTF8String, Bytes: []byte(canon)}
+	default:
+		return v
+	}
+}
+
+func canonicalizeX509String(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v' {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+		inSpace = false
+	}
+	res := b.String()
+	return strings.TrimSuffix(res, " ")
 }
 
 // EnsureProxyCA installs the configured proxy CA when one is set
@@ -414,9 +594,8 @@ func (d *Device) EnsureProxyCA(ctx context.Context) error {
 }
 
 // installProxyCA puts the proxy CA into the system store (root;
-// writable system or apex overlay via tmpfs trick used by modules).
-// Stock Magisk variants accept a module-less install on userdebug; on
-// production this degrades the component rather than failing the env.
+// Android 14+ Conscrypt APEX tmpfs overlay, or /system/etc/security/cacerts
+// on older releases).
 func (d *Device) installProxyCA(ctx context.Context) error {
 	hash := caSubjectHash(d.cfg.ProxyCAPEM)
 	if hash == "" {
@@ -426,13 +605,35 @@ func (d *Device) installProxyCA(ctx context.Context) error {
 	if err := d.tr.SyncSend(ctx, d.cfg.Serial, remote, 0o100644, strings.NewReader(d.cfg.ProxyCAPEM)); err != nil {
 		return err
 	}
-	script := strings.Join([]string{
-		"mount -o rw,remount /system 2>/dev/null; mount -o rw,remount / 2>/dev/null",
-		"cp " + remote + " /system/etc/security/cacerts/" + hash + ".0 2>/dev/null || true",
-		"chmod 644 /system/etc/security/cacerts/" + hash + ".0 2>/dev/null || true",
-		"chcon u:object_r:system_file:s0 /system/etc/security/cacerts/" + hash + ".0 2>/dev/null || true",
-		"ls /system/etc/security/cacerts/" + hash + ".0",
-	}, "; ")
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _, _ = d.Shell(cleanCtx, "rm -f "+remote)
+	}()
+	// On Android 14+ (API 34+), Conscrypt loads system CAs from
+	// /apex/com.android.conscrypt/cacerts. Mount a writable tmpfs overlay
+	// copying existing CAs plus ours when not already mounted.
+	script := fmt.Sprintf(`
+if [ -d /apex/com.android.conscrypt/cacerts ]; then
+  if [ ! -f /apex/com.android.conscrypt/cacerts/%s.0 ]; then
+    tmp=/data/local/tmp/craggy-cacerts
+    mkdir -p "$tmp"
+    cp /apex/com.android.conscrypt/cacerts/* "$tmp/" 2>/dev/null || true
+    cp %s "$tmp/%s.0"
+    mount -t tmpfs tmpfs /apex/com.android.conscrypt/cacerts 2>/dev/null || true
+    cp "$tmp"/* /apex/com.android.conscrypt/cacerts/ 2>/dev/null || true
+    chmod 644 /apex/com.android.conscrypt/cacerts/* 2>/dev/null || true
+    chcon u:object_r:system_file:s0 /apex/com.android.conscrypt/cacerts/* 2>/dev/null || true
+    rm -rf "$tmp"
+  fi
+  ls /apex/com.android.conscrypt/cacerts/%s.0 2>/dev/null
+else
+  mount -o rw,remount /system 2>/dev/null; mount -o rw,remount / 2>/dev/null
+  cp %s /system/etc/security/cacerts/%s.0 2>/dev/null || true
+  chmod 644 /system/etc/security/cacerts/%s.0 2>/dev/null || true
+  chcon u:object_r:system_file:s0 /system/etc/security/cacerts/%s.0 2>/dev/null || true
+  ls /system/etc/security/cacerts/%s.0 2>/dev/null
+fi`, hash, remote, hash, hash, remote, hash, hash, hash, hash)
 	out, _, err := d.RootShell(ctx, script)
 	if err != nil {
 		return err

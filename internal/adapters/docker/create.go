@@ -94,6 +94,7 @@ func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 
 	// Per-environment network.
 	netName := networkNameFor(id)
+	createdNet := ""
 	netMode := container.NetworkMode("none")
 	mkNet := func(internal bool) error {
 		_, err := a.cli.NetworkCreate(ctx, netName, client.NetworkCreateOptions{
@@ -101,13 +102,14 @@ func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 			Labels: map[string]string{LabelEnv: id, LabelManager: a.ManagerID},
 		})
 		if err == nil {
+			createdNet = netName
 			netMode = container.NetworkMode(netName)
 		}
 		return err
 	}
 	switch s.Network {
 	case envspec.NetworkNone, "":
-		_ = mkNet(true) // best-effort, as before: "none" still isolates
+		netMode = container.NetworkMode("none")
 	case envspec.NetworkIsolated:
 		if err := mkNet(true); err != nil {
 			return nil, fmt.Errorf("docker: create network: %w", engineErr(err))
@@ -161,10 +163,10 @@ func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 		},
 	})
 	if err != nil {
-		a.removeNetwork(ctx, netName)
+		a.removeNetwork(ctx, createdNet)
 		return nil, fmt.Errorf("docker: create container: %w", engineErr(err))
 	}
-	inst := &Instance{ad: a, envID: id, id: create.ID, name: name, network: netName,
+	inst := &Instance{ad: a, envID: id, id: create.ID, name: name, network: createdNet,
 		spec: s, image: digest, credEnv: map[string]string{}}
 	if _, err := a.cli.ContainerStart(ctx, create.ID, client.ContainerStartOptions{}); err != nil {
 		// Partial success: hand the instance back with the error so
@@ -243,8 +245,11 @@ func (a *Adapter) startEgressSidecar(ctx context.Context, inst *Instance, netNam
 	if err != nil {
 		return err
 	}
-	_, err = a.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{})
-	return err
+	if _, err := a.cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		_, _ = a.cli.ContainerRemove(context.Background(), res.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+		return err
+	}
+	return nil
 }
 
 func (a *Adapter) removeNetwork(ctx context.Context, name string) {
@@ -261,7 +266,8 @@ func (i *Instance) Dispose(ctx context.Context, op adapter.OpContext, disp adapt
 	if disp != adapter.Destroy && disp != adapter.ResetToPool {
 		return fmt.Errorf("%w: docker disposition %q", adapter.ErrUnsupported, disp)
 	}
-	if res, err := i.ad.cli.ContainerList(ctx, client.ContainerListOptions{All: true}); err == nil {
+	filters := make(client.Filters).Add("label", LabelEnv+"="+i.envID)
+	if res, err := i.ad.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: filters}); err == nil {
 		for _, sum := range res.Items {
 			if sum.Labels[LabelEnv] == i.envID && sum.ID != i.id {
 				_, _ = i.ad.cli.ContainerRemove(ctx, sum.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
@@ -413,6 +419,7 @@ type buildMessage struct {
 	Stream   string `json:"stream"`
 	Status   string `json:"status"`
 	ID       string `json:"id"`
+	ErrorStr string `json:"error"`
 	Progress *struct {
 		Current int64 `json:"current"`
 		Total   int64 `json:"total"`

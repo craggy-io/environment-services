@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/craggy-io/environment-services/envspec"
 )
@@ -130,7 +132,11 @@ func Where(m map[string]any) (envspec.Filter, error) {
 		case []any:
 			f = append(f, envspec.Predicate{Field: k, Op: envspec.OpIn, Value: t})
 		default:
-			f = append(f, envspec.Predicate{Field: k, Op: envspec.OpEq, Value: v})
+			if rv := reflect.ValueOf(v); rv.IsValid() && (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Type().Elem().Kind() != reflect.Uint8 {
+				f = append(f, envspec.Predicate{Field: k, Op: envspec.OpIn, Value: v})
+			} else {
+				f = append(f, envspec.Predicate{Field: k, Op: envspec.OpEq, Value: v})
+			}
 		}
 	}
 	if _, err := compileFilter(f); err != nil {
@@ -143,9 +149,8 @@ func (f compiledFilter) match(ev envspec.SignalEvent) bool {
 	if len(f) == 0 {
 		return true
 	}
-	m := dataMap(ev)
 	for _, p := range f {
-		v, ok := lookup(m, p.field)
+		v, ok := DataField(ev, p.field)
 		if !p.matchValue(v, ok) {
 			return false
 		}
@@ -165,16 +170,23 @@ func (p compiledPredicate) matchValue(v any, ok bool) bool {
 		if !ok {
 			return false
 		}
-		list, isList := p.value.([]any)
-		if !isList {
-			return valuesEqual(v, p.value)
-		}
-		for _, item := range list {
-			if valuesEqual(v, item) {
-				return true
+		if list, isList := p.value.([]any); isList {
+			for _, item := range list {
+				if valuesEqual(v, item) {
+					return true
+				}
 			}
+			return false
 		}
-		return false
+		if rv := reflect.ValueOf(p.value); rv.IsValid() && (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) {
+			for i := 0; i < rv.Len(); i++ {
+				if valuesEqual(v, rv.Index(i).Interface()) {
+					return true
+				}
+			}
+			return false
+		}
+		return valuesEqual(v, p.value)
 	case envspec.OpPrefix:
 		s, sok := v.(string)
 		prefix, pok := p.value.(string)
@@ -231,33 +243,243 @@ func MatchGlob(pattern, name string) bool {
 	return ok
 }
 
-func dataMap(ev envspec.SignalEvent) map[string]any {
-	m := map[string]any{
-		"stream": ev.Stream, "source": ev.Source, "collector": ev.Collector,
+type structFieldSpec struct {
+	index     []int
+	omitEmpty bool
+}
+
+var (
+	structFieldsCache sync.Map // reflect.Type -> map[string]structFieldSpec
+	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+)
+
+func cachedStructFields(t reflect.Type) map[string]structFieldSpec {
+	if v, ok := structFieldsCache.Load(t); ok {
+		return v.(map[string]structFieldSpec)
 	}
-	switch d := ev.Data.(type) {
-	case map[string]any:
-		for k, v := range d {
-			m[k] = v
+	fields := map[string]structFieldSpec{}
+	collectStructFields(t, nil, fields)
+	actual, _ := structFieldsCache.LoadOrStore(t, fields)
+	return actual.(map[string]structFieldSpec)
+}
+
+func collectStructFields(t reflect.Type, prefix []int, out map[string]structFieldSpec) {
+	// Collect direct fields first so outer fields shadow embedded struct fields.
+	type embedded struct {
+		typ   reflect.Type
+		index []int
+	}
+	var embeds []embedded
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		isUnexported := !sf.IsExported()
+		if isUnexported && !sf.Anonymous {
+			continue
 		}
-	case nil, []byte, string:
-		// envelope only
-	default:
-		if b, err := json.Marshal(d); err == nil {
-			var mm map[string]any
-			if json.Unmarshal(b, &mm) == nil {
-				for k, v := range mm {
-					m[k] = v
-				}
+		idx := make([]int, len(prefix)+1)
+		copy(idx, prefix)
+		idx[len(prefix)] = i
+
+		tag := sf.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, opts, _ := strings.Cut(tag, ",")
+		if sf.Anonymous && name == "" {
+			ft := sf.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				embeds = append(embeds, embedded{typ: ft, index: idx})
+				continue
+			}
+			if isUnexported {
+				continue
+			}
+		} else if isUnexported {
+			continue
+		}
+		if name == "" {
+			name = sf.Name
+		}
+		omitEmpty := false
+		for opts != "" {
+			var opt string
+			opt, opts, _ = strings.Cut(opts, ",")
+			if opt == "omitempty" {
+				omitEmpty = true
 			}
 		}
+		if _, exists := out[name]; !exists {
+			out[name] = structFieldSpec{index: idx, omitEmpty: omitEmpty}
+		}
 	}
-	return m
+	for _, emb := range embeds {
+		collectStructFields(emb.typ, emb.index, out)
+	}
+}
+
+func isEmptyReflectValue(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
+		return v.Len() == 0
+	case reflect.Bool:
+		return !v.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return v.Int() == 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return v.Uint() == 0
+	case reflect.Float32, reflect.Float64:
+		return v.Float() == 0
+	case reflect.Interface, reflect.Pointer:
+		return v.IsNil()
+	}
+	return false
+}
+
+func normalizeFieldValue(v reflect.Value) any {
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return nil
+		}
+		v = v.Elem()
+	}
+	if v.Type().PkgPath() != "" {
+		switch v.Kind() {
+		case reflect.String:
+			return v.String()
+		case reflect.Bool:
+			return v.Bool()
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return v.Int()
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			return v.Uint()
+		case reflect.Float32, reflect.Float64:
+			return v.Float()
+		}
+	}
+	return v.Interface()
+}
+
+func lookupInData(data any, field string) (any, bool) {
+	if data == nil {
+		return nil, false
+	}
+	cur := data
+	rest := field
+	for {
+		var part string
+		var more bool
+		part, rest, more = strings.Cut(rest, ".")
+
+		if cur == nil {
+			return nil, false
+		}
+		if mm, ok := cur.(map[string]any); ok {
+			v, exists := mm[part]
+			if !exists {
+				return nil, false
+			}
+			if !more {
+				return v, true
+			}
+			cur = v
+			continue
+		}
+
+		rv := reflect.ValueOf(cur)
+		for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
+			if rv.IsNil() {
+				return nil, false
+			}
+			rv = rv.Elem()
+		}
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.Type().Key().Kind() != reflect.String {
+				return nil, false
+			}
+			kv := reflect.ValueOf(part)
+			if rv.Type().Key() != kv.Type() {
+				kv = kv.Convert(rv.Type().Key())
+			}
+			mv := rv.MapIndex(kv)
+			if !mv.IsValid() {
+				return nil, false
+			}
+			if !more {
+				return normalizeFieldValue(mv), true
+			}
+			cur = mv.Interface()
+		case reflect.Struct:
+			if rv.Type().Implements(jsonMarshalerType) || reflect.PointerTo(rv.Type()).Implements(jsonMarshalerType) {
+				b, err := json.Marshal(cur)
+				if err != nil {
+					return nil, false
+				}
+				var mm map[string]any
+				if json.Unmarshal(b, &mm) != nil {
+					return nil, false
+				}
+				rem := part
+				if more {
+					rem = part + "." + rest
+				}
+				return lookup(mm, rem)
+			}
+			spec, exists := cachedStructFields(rv.Type())[part]
+			if !exists {
+				return nil, false
+			}
+			fv, ok := fieldByIndexSafe(rv, spec.index)
+			if !ok {
+				return nil, false
+			}
+			if spec.omitEmpty && isEmptyReflectValue(fv) {
+				return nil, false
+			}
+			if !more {
+				return normalizeFieldValue(fv), true
+			}
+			cur = fv.Interface()
+		default:
+			return nil, false
+		}
+	}
+}
+
+func fieldByIndexSafe(v reflect.Value, index []int) (reflect.Value, bool) {
+	for _, i := range index {
+		if v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return reflect.Value{}, false
+			}
+			v = v.Elem()
+		}
+		v = v.Field(i)
+	}
+	return v, true
 }
 
 // DataField reads one dotted field from an event (rules use it too).
 func DataField(ev envspec.SignalEvent, field string) (any, bool) {
-	return lookup(dataMap(ev), field)
+	switch ev.Data.(type) {
+	case nil, []byte, string:
+	default:
+		if v, ok := lookupInData(ev.Data, field); ok {
+			return v, true
+		}
+	}
+	switch field {
+	case "stream":
+		return ev.Stream, true
+	case "source":
+		return ev.Source, true
+	case "collector":
+		return ev.Collector, true
+	}
+	return nil, false
 }
 
 func lookup(m map[string]any, field string) (any, bool) {

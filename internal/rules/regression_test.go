@@ -343,3 +343,221 @@ on("test.d@1", fn=f)`
 		t.Fatalf("trigger data = %+v, want n=4 total=102", res.Triggers[0].Data)
 	}
 }
+
+func TestLoadSurvivesCallerCtxCancelAndCloseStops(t *testing.T) {
+	hub := signalcore.NewHub()
+	defer hub.Close()
+	eng := rules.NewEngine(hub, nil)
+	defer eng.Close()
+
+	loadCtx, cancel := context.WithCancel(context.Background())
+	src := `rule(name="durable", version=1, params={})
+def f(ev):
+    trigger("alive", {})
+on("test.ping@1", fn=f)`
+	if _, err := eng.Load(loadCtx, []byte(src), "t", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Cancel caller's per-RPC context right after Load returns.
+	cancel()
+	time.Sleep(30 * time.Millisecond)
+
+	hub.Publish(envspec.SignalEvent{Stream: "test.ping@1", Source: "host", Data: map[string]any{}})
+	waitTrigger(t, eng, "durable")
+
+	eng.Close()
+	if list := eng.List(); len(list) != 0 {
+		t.Fatalf("instances remained after Close: %+v", list)
+	}
+	if _, err := eng.Load(context.Background(), []byte(src), "t", nil); err == nil {
+		t.Fatal("Load after Close should fail")
+	}
+}
+
+func TestLoadDifferentParamsCoexist(t *testing.T) {
+	hub := signalcore.NewHub()
+	defer hub.Close()
+	eng := rules.NewEngine(hub, nil)
+	defer eng.Close()
+
+	src := `rule(name="paramrule", version=1, params={"env": str})
+def f(ev):
+    trigger("hit_" + params.env, {})
+on("test.p@1", source=params.env, fn=f)`
+	idA, err := eng.Load(context.Background(), []byte(src), "t", map[string]any{"env": "env_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := eng.Load(context.Background(), []byte(src), "t", map[string]any{"env": "env_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eng.List()) != 2 {
+		t.Fatalf("expected 2 sibling instances, got %+v", eng.List())
+	}
+	// Reloading env_a replaces only idA, leaving idB intact.
+	idA2, err := eng.Load(context.Background(), []byte(src), "t2", map[string]any{"env": "env_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idA2 == idA {
+		t.Fatal("reload should allocate a new instance id")
+	}
+	list := eng.List()
+	if len(list) != 2 {
+		t.Fatalf("expected 2 instances after reloading one param set, got %+v", list)
+	}
+	hasB := false
+	for _, in := range list {
+		if in.ID == string(idB) {
+			hasB = true
+		}
+	}
+	if !hasB {
+		t.Fatalf("reloading env_a killed sibling env_b: %+v", list)
+	}
+}
+
+func TestCrossRuleLoopTerminatesAtDepth4(t *testing.T) {
+	hub := signalcore.NewHub()
+	defer hub.Close()
+	eng := rules.NewEngine(hub, nil)
+	defer eng.Close()
+
+	ruleA := `rule(name="ping_a", version=1, params={})
+def f(ev):
+    emit("custom.pong@1", {"from": "a"})
+on("custom.ping@1", fn=f)`
+	ruleB := `rule(name="ping_b", version=1, params={})
+def f(ev):
+    emit("custom.ping@1", {"from": "b"})
+on("custom.pong@1", fn=f)`
+	if _, err := eng.Load(context.Background(), []byte(ruleA), "a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Load(context.Background(), []byte(ruleB), "b", nil); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := hub.Subscribe(context.Background(), envspec.Selector{Streams: []string{"custom.*"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	hub.Publish(envspec.SignalEvent{Stream: "custom.ping@1", Source: "host", Data: map[string]any{"seed": true}})
+	var seen []envspec.SignalEvent
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case ev := <-sub.Events():
+			seen = append(seen, ev)
+			if len(seen) > 10 {
+				t.Fatalf("rule loop did not terminate at depth 4 (saw %d events)", len(seen))
+			}
+		case <-timer.C:
+			goto done
+		}
+	}
+done:
+	// Depth 0 (seed) -> 1 (pong) -> 2 (ping) -> 3 (pong) -> depth 4 dropped = 4 total events.
+	if len(seen) != 4 {
+		t.Fatalf("expected 4 events (depths 0..3), got %d: %+v", len(seen), seen)
+	}
+}
+
+func TestBacktestIsolatesLogFaultAndUnsortedEvents(t *testing.T) {
+	hub := signalcore.NewHub()
+	defer hub.Close()
+	sub, err := hub.Subscribe(context.Background(), envspec.Selector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	var sinkCalls int
+	eng := rules.NewEngine(hub, nil, rules.WithTriggerSink(func(tr rules.Trigger) (string, error) {
+		sinkCalls++
+		return "", nil
+	}))
+	defer eng.Close()
+
+	src := `rule(name="faulty_test", version=1, params={})
+def f(ev):
+    log("noisy", ev.data.i)
+    x = 1 // 0
+on("test.e@1", fn=f)`
+	base := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	var evs []envspec.SignalEvent
+	for i := 0; i < 6; i++ {
+		evs = append(evs, envspec.SignalEvent{Stream: "test.e@1", Source: "host", Time: base.Add(time.Duration(i) * time.Second), Data: map[string]any{"i": i}})
+	}
+	res, err := eng.Test(context.Background(), []byte(src), nil, evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Faults != 6 {
+		t.Fatalf("faults = %d, want 6", res.Faults)
+	}
+	if sinkCalls != 0 {
+		t.Fatalf("Engine.Test leaked %d trigger sink calls", sinkCalls)
+	}
+	select {
+	case ev := <-sub.Events():
+		t.Fatalf("Engine.Test leaked event to live hub: %+v", ev)
+	default:
+	}
+
+	// Unsorted events: earlier event placed second must still initialize virtual clock cleanly.
+	orderSrc := `rule(name="ordered_test", version=1, params={})
+win = window("5s")
+def f(ev):
+    win.add(ev.time, ev.data.v)
+    trigger("seen", {"mean": win.mean(), "count": win.count()})
+on("test.o@1", fn=f)`
+	unsorted := []envspec.SignalEvent{
+		{Stream: "test.o@1", Source: "host", Time: base.Add(10*time.Second + 500*time.Millisecond), Data: map[string]any{"v": 20}},
+		{Stream: "test.o@1", Source: "host", Time: base.Add(1 * time.Second), Data: map[string]any{"v": 10}},
+	}
+	res2, err := eng.Test(context.Background(), []byte(orderSrc), nil, unsorted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Triggers) != 2 || res2.Triggers[0].Time != base.Add(1*time.Second) || res2.Triggers[0].Data["count"] != float64(1) {
+		t.Fatalf("unsorted backtest wrong: %+v", res2.Triggers)
+	}
+}
+
+func TestHelperDurationValidationAndDistinctExpiry(t *testing.T) {
+	hub := signalcore.NewHub()
+	defer hub.Close()
+	eng := rules.NewEngine(hub, nil)
+	defer eng.Close()
+
+	for _, expr := range []string{`window("0s")`, `window("-1s")`, `quantiles("0s")`, `distinct("0s")`, `dedupe("-5s")`} {
+		src := "rule(name=\"bad\", version=1, params={})\nx = " + expr + "\n"
+		if _, err := eng.Test(context.Background(), []byte(src), nil, nil); err == nil {
+			t.Fatalf("%s should reject non-positive duration", expr)
+		}
+	}
+
+	// Distinct.Count() must prune expired entries even without another Add().
+	src := `rule(name="dist", version=1, params={})
+d = distinct("2s")
+def on_e(ev):
+    d.add(ev.data.k)
+def check():
+    trigger("cnt", {"n": d.count()})
+on("test.k@1", fn=on_e)
+every("5s", check)`
+	base := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	res, err := eng.Test(context.Background(), []byte(src), nil, []envspec.SignalEvent{
+		{Stream: "test.k@1", Source: "host", Time: base, Data: map[string]any{"k": "a"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Triggers) != 1 || res.Triggers[0].Data["n"] != float64(0) {
+		t.Fatalf("expired distinct key was not pruned by Count(): %+v", res.Triggers)
+	}
+}

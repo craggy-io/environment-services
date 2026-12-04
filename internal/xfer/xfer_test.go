@@ -1,6 +1,7 @@
 package xfer_test
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -178,5 +180,215 @@ func TestTarManyFiles(t *testing.T) {
 	st, err = xfer.ReadTar(ctx, &buf, sink, xfer.Options{})
 	if err != nil || st.Files != 2000 || len(sink.Files) != 2000 {
 		t.Fatalf("read: %+v %v got %d", st, err, len(sink.Files))
+	}
+}
+
+func TestReadTarSpoolCleansTempFiles(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	t.Setenv("TMP", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMPDIR", tmpDir)
+
+	big := bytes.Repeat([]byte("A"), (1<<20)+1024)
+	var buf bytes.Buffer
+	if _, err := xfer.WriteTar(ctx, envspec.MemSource(map[string][]byte{"big.bin": big}), &buf, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	sink := envspec.NewMemSink()
+	if _, err := xfer.ReadTar(ctx, &buf, sink, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(sink.Files["big.bin"], big) {
+		t.Fatalf("big.bin content mismatch")
+	}
+	left, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("leaked temp files: %v", left)
+	}
+}
+
+func TestChainedRelativeSymlinkEscapeBlocked(t *testing.T) {
+	ctx := context.Background()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, hdr := range []*tar.Header{
+		{Name: "a/b", Typeflag: tar.TypeSymlink, Linkname: "..", Mode: 0o777},
+		{Name: "a/b/escape", Typeflag: tar.TypeSymlink, Linkname: "..", Mode: 0o777},
+	} {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sink := envspec.NewMemSink()
+	st, err := xfer.ReadTar(ctx, bytes.NewReader(buf.Bytes()), sink, xfer.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Skipped != 1 {
+		t.Fatalf("expected chained escape symlink to be skipped, stats=%+v", st)
+	}
+	if _, ok := sink.Files["a/b/escape"]; ok {
+		t.Fatal("chained escape symlink reached sink")
+	}
+
+	// Direct DirSink check when OS supports symlinks.
+	dir := filepath.Join(t.TempDir(), "sink")
+	ds := xfer.DirSink(dir)
+	if err := ds.Add("a/b", 0o120000, strings.NewReader("..")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on this Windows host: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if err := ds.Add("a/b/escape", 0o120000, strings.NewReader("..")); err == nil {
+		t.Fatal("DirSink accepted chained relative symlink escape")
+	}
+}
+
+func TestDirSourceSingleFileAndLocalManifestCollision(t *testing.T) {
+	ctx := context.Background()
+	// Single-file DirSource.
+	single := filepath.Join(t.TempDir(), "solo.txt")
+	if err := os.WriteFile(single, []byte("solo-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if _, err := xfer.WriteTar(ctx, xfer.DirSource(single), &buf, xfer.Options{}); err != nil {
+		t.Fatalf("WriteTar single file DirSource: %v", err)
+	}
+	sink := envspec.NewMemSink()
+	if _, err := xfer.ReadTar(ctx, &buf, sink, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if string(sink.Files["solo.txt"]) != "solo-data" {
+		t.Fatalf("solo.txt = %q", sink.Files["solo.txt"])
+	}
+
+	// Directory containing a single file with the same name as the directory.
+	sameDir := filepath.Join(t.TempDir(), "dup")
+	if err := os.MkdirAll(sameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sameDir, "dup"), []byte("inner"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	man, err := xfer.LocalManifest(sameDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(man) != 1 || man[0].Path != "dup" || man[0].Size != 5 || man[0].Digest == "" {
+		t.Fatalf("LocalManifest same-name dir = %+v", man)
+	}
+
+	// Slash-sorted order check: "a-b/x" vs "a/x" ('-' < '/' in ASCII, whereas '-' < '\' too,
+	// test "a/x" vs "a_b/x": '/' (47) < '_' (95), while on Windows '\' (92) < '_' (95)
+	// and '.' (46) < '/' (47) vs '.' (46) < '\' (92), and "a/z" vs "a.b/x": '.' < '/'!
+	// Specifically "a.b" vs "a/x" -> '.' (46) < '/' (47), "a-b" < "a/x" < "a0/x").
+	sortDir := t.TempDir()
+	for _, rel := range []string{"a_b/f", "a/f", "a-b/f"} {
+		full := filepath.Join(sortDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	man2, err := xfer.LocalManifest(sortDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(man2); i++ {
+		if man2[i-1].Path >= man2[i].Path {
+			t.Fatalf("LocalManifest not slash-sorted: %+v", man2)
+		}
+	}
+}
+
+func TestSingleFileSourceModeAndExtraFiles(t *testing.T) {
+	ctx := context.Background()
+	var buf bytes.Buffer
+	if _, err := xfer.WriteTar(ctx, xfer.SingleFileSourceMode("secret.key", []byte("top"), 0o100400), &buf, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	sink := envspec.NewMemSink()
+	if _, err := xfer.ReadTar(ctx, &buf, sink, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if sink.Modes["secret.key"] != 0o100400 || string(sink.Files["secret.key"]) != "top" {
+		t.Fatalf("mode=%o content=%q", sink.Modes["secret.key"], sink.Files["secret.key"])
+	}
+
+	// WriteTarSubset with ExtraFiles writes a single valid tar stream including .craggy-delete.
+	buf.Reset()
+	src := envspec.MemSource(map[string][]byte{"keep.txt": []byte("k"), "skip.txt": []byte("s")})
+	opts := xfer.Options{ExtraFiles: map[string][]byte{xfer.DeleteListName: []byte("old.txt\n")}}
+	if _, err := xfer.WriteTarSubset(ctx, src, map[string]bool{"keep.txt": true}, &buf, opts); err != nil {
+		t.Fatal(err)
+	}
+	sink2 := envspec.NewMemSink()
+	if _, err := xfer.ReadTar(ctx, &buf, sink2, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if string(sink2.Files["keep.txt"]) != "k" || string(sink2.Files[xfer.DeleteListName]) != "old.txt\n" {
+		t.Fatalf("extra files tar: %+v", sink2.Files)
+	}
+	if _, skipped := sink2.Files["skip.txt"]; skipped {
+		t.Fatal("subset included non-selected file")
+	}
+}
+
+func TestCleanTarNameAndMaxBytes(t *testing.T) {
+	ctx := context.Background()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	entries := []struct {
+		name string
+		body string
+	}{
+		{"a//b/./c.txt", "ok"},
+		{"./dir/sub/d.txt", "clean"},
+		{"C:evil.txt", "bad"},
+		{"/C:/also-evil.txt", "bad"},
+		{"../escape.txt", "bad"},
+	}
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(e.body))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sink := envspec.NewMemSink()
+	if _, err := xfer.ReadTar(ctx, &buf, sink, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if string(sink.Files["a/b/c.txt"]) != "ok" || string(sink.Files["dir/sub/d.txt"]) != "clean" {
+		t.Fatalf("cleaned files = %v", sink.Files)
+	}
+	for name := range sink.Files {
+		if strings.Contains(name, "evil") || strings.Contains(name, "escape") {
+			t.Fatalf("unsafe name reached sink: %q", name)
+		}
+	}
+
+	// MaxBytes bound enforcement.
+	var bigBuf bytes.Buffer
+	if _, err := xfer.WriteTar(ctx, envspec.MemSource(map[string][]byte{"a": bytes.Repeat([]byte("x"), 200)}), &bigBuf, xfer.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := xfer.ReadTar(ctx, &bigBuf, envspec.NewMemSink(), xfer.Options{MaxBytes: 100}); err == nil {
+		t.Fatal("expected MaxBytes error")
 	}
 }

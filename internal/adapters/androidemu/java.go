@@ -19,20 +19,27 @@ var lookPath = osexec.LookPath
 // studioRuntimes are where Android Studio keeps its bundled Java, by OS.
 func studioRuntimes() []string {
 	home, _ := os.UserHomeDir()
+	var out []string
 	switch runtime.GOOS {
 	case "windows":
-		return []string{
-			filepath.Join(os.Getenv("ProgramFiles"), "Android", "Android Studio", "jbr"),
-			filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Android Studio", "jbr"),
+		if pf := os.Getenv("ProgramFiles"); pf != "" {
+			out = append(out, filepath.Join(pf, "Android", "Android Studio", "jbr"))
+		}
+		if la := os.Getenv("LOCALAPPDATA"); la != "" {
+			out = append(out, filepath.Join(la, "Programs", "Android Studio", "jbr"))
 		}
 	case "darwin":
-		return []string{
-			"/Applications/Android Studio.app/Contents/jbr/Contents/Home",
-			filepath.Join(home, "Applications", "Android Studio.app", "Contents", "jbr", "Contents", "Home"),
+		out = append(out, "/Applications/Android Studio.app/Contents/jbr/Contents/Home")
+		if home != "" {
+			out = append(out, filepath.Join(home, "Applications", "Android Studio.app", "Contents", "jbr", "Contents", "Home"))
 		}
 	default:
-		return []string{"/opt/android-studio/jbr", filepath.Join(home, "android-studio", "jbr")}
+		out = append(out, "/opt/android-studio/jbr")
+		if home != "" {
+			out = append(out, filepath.Join(home, "android-studio", "jbr"))
+		}
 	}
+	return out
 }
 
 // hasJava says whether dir is a Java home: it holds bin/java.

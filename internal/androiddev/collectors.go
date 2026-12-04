@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/craggy-io/environment-services/envspec"
+	"github.com/craggy-io/environment-services/internal/adb"
 	"github.com/craggy-io/environment-services/internal/signalcore"
 )
 
@@ -111,6 +113,10 @@ func execLinesOnce(ctx context.Context, dev *Device, c guestCmd, fn func(string)
 		go io.Copy(io.Discard, proc.Stderr)
 	}
 	rerr := readLines(ctx, proc.Stdout, fn)
+	if rerr != nil {
+		// Kill before Wait so a stalled unbuffered stdout pipe cannot deadlock.
+		_ = proc.Kill()
+	}
 	code, werr := proc.Wait()
 	if ctx.Err() != nil {
 		return nil
@@ -142,7 +148,7 @@ func probeScript(ctx context.Context, dev *Device, user, script string) error {
 	if proc.Stderr != nil {
 		go io.Copy(io.Discard, proc.Stderr)
 	}
-	out, _ := io.ReadAll(io.LimitReader(proc.Stdout, 4096))
+	out, _ := readPrefix(proc.Stdout, 4096)
 	_, _ = proc.Wait()
 	if ctx.Err() != nil {
 		return fmt.Errorf("the check timed out on the environment")
@@ -283,43 +289,56 @@ func (f *fsActivityCollector) Run(ctx context.Context, params json.RawMessage, o
 	if len(p.Roots) == 0 {
 		p.Roots = []string{f.dev.Workspace()}
 	}
-	// inotifyd prints "<mask> <path> [<file>]"; one instance per root.
-	// The first watcher to die ends the run (core restarts it).
-	errCh := make(chan error, len(p.Roots))
-	for _, root := range p.Roots {
-		root := root
-		go func() {
-			errCh <- guestExecLines(ctx, f.dev, "inotifyd - "+root+" 2>/dev/null", func(line string) {
-				if d, ok := parseInotifydLine(line, root); ok {
-					out.Emit(envspec.SignalEvent{Stream: envspec.StreamFSActivity, Data: d})
-				}
-			})
-		}()
-	}
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	// Run one root inotifyd instance over all roots via argv (safe quoting,
+	// root permissions for /data/data, and zero multi-goroutine leaks).
+	argv := append([]string{"inotifyd", "-"}, p.Roots...)
+	return execLinesOnce(ctx, f.dev, guestCmd{Argv: argv, User: "root"}, func(line string) {
+		if d, ok := parseInotifydLine(line, p.Roots); ok {
+			out.Emit(envspec.SignalEvent{Stream: envspec.StreamFSActivity, Data: d})
+		}
+	})
 }
 
-// parseInotifydLine parses busybox/toybox inotifyd output "events path file".
-func parseInotifydLine(line, root string) (envspec.FSActivityData, bool) {
-	f := strings.Fields(line)
-	if len(f) < 2 {
+// parseInotifydLine parses toybox/busybox inotifyd tab-separated output
+// "<mask>\t<dir>[\t<file>]" without breaking on spaces in paths.
+func parseInotifydLine(line string, roots []string) (envspec.FSActivityData, bool) {
+	line = strings.TrimRight(line, "\r\n")
+	parts := strings.SplitN(line, "\t", 3)
+	if len(parts) < 2 {
+		parts = strings.Fields(line)
+	}
+	if len(parts) < 2 {
 		return envspec.FSActivityData{}, false
 	}
-	maskMap := map[byte]string{'c': "create", 'm': "modify", 'd': "delete", 'o': "open", 'x': "attrib", '0': "move", 'e': "move"}
+	// Toybox/busybox inotifyd event characters:
+	// n=create, c=modify, d/D=delete, r=open, e=attrib, m/y/M=move, w/0=close.
+	maskMap := map[byte]string{
+		'n': "create",
+		'c': "modify",
+		'd': "delete", 'D': "delete",
+		'r': "open",
+		'e': "attrib",
+		'm': "move", 'y': "move", 'M': "move",
+		'w': "close", '0': "close",
+	}
 	op := "activity"
-	if len(f[0]) > 0 {
-		if o, ok := maskMap[f[0][0]]; ok {
+	if len(parts[0]) > 0 {
+		if o, ok := maskMap[parts[0][0]]; ok {
 			op = o
 		}
 	}
-	path := f[1]
-	if len(f) > 2 {
-		path = strings.TrimSuffix(path, "/") + "/" + f[2]
+	dir := parts[1]
+	path := dir
+	if len(parts) > 2 && parts[2] != "" {
+		path = strings.TrimSuffix(dir, "/") + "/" + parts[2]
+	}
+	root := dir
+	for _, r := range roots {
+		clean := strings.TrimSuffix(r, "/")
+		if dir == clean || strings.HasPrefix(dir, clean+"/") {
+			root = r
+			break
+		}
 	}
 	return envspec.FSActivityData{Path: path, Op: op, Root: root}, true
 }
@@ -348,6 +367,9 @@ else echo ok; fi`)
 func (p *pcapCollector) Params() *jsonschema.Schema {
 	return objSchema(map[string]*jsonschema.Schema{"interface": strSchema(), "filter": strSchema()})
 }
+
+var pcapIfacePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+
 func (p *pcapCollector) Run(ctx context.Context, params json.RawMessage, out signalcore.Emitter) error {
 	var pp struct {
 		Interface string `json:"interface"`
@@ -358,7 +380,14 @@ func (p *pcapCollector) Run(ctx context.Context, params json.RawMessage, out sig
 	if iface == "" {
 		iface = "any"
 	}
-	cmdline := p.dev.RootCmd("tcpdump -i " + iface + " -U -w - " + pp.Filter)
+	if !pcapIfacePattern.MatchString(iface) {
+		return fmt.Errorf("net.pcap: invalid interface name %q", iface)
+	}
+	argv := []string{"tcpdump", "-i", iface, "-U", "-w", "-"}
+	if f := strings.TrimSpace(pp.Filter); f != "" {
+		argv = append(argv, f)
+	}
+	cmdline := p.dev.RootCmd(adb.Quote(argv))
 	rc, closeFn, err := p.dev.tr.ExecOut(ctx, p.dev.cfg.Serial, cmdline, nil)
 	if err != nil {
 		return fmt.Errorf("net.pcap: %w", err)

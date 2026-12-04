@@ -24,8 +24,9 @@ import (
 type EnvCapDeps struct {
 	m *Manager
 
-	mu   sync.Mutex
-	pins map[string]*pinEntry // pin id → record + unpin (envcapimpl.go)
+	mu          sync.Mutex
+	pins        map[string]*pinEntry // pin id → record + unpin (envcapimpl.go)
+	pinInflight map[string]*pinCall  // pinKey → in-flight PinCollector call
 }
 
 // envcap.Manager is satisfied here, never the other way round:
@@ -35,7 +36,7 @@ var _ envcap.Manager = (*EnvCapDeps)(nil)
 // NewEnvCapDeps returns the capability deps for m, ready to assign
 // to envcap.Deps.Manager.
 func NewEnvCapDeps(m *Manager) *EnvCapDeps {
-	return &EnvCapDeps{m: m, pins: map[string]*pinEntry{}}
+	return &EnvCapDeps{m: m, pins: map[string]*pinEntry{}, pinInflight: map[string]*pinCall{}}
 }
 
 func (d *EnvCapDeps) handle(id string) (core.Handle, error) { return d.m.core.Get(id) }

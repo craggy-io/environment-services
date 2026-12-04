@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
 	"github.com/craggy-io/environment-services/internal/adapter"
@@ -31,6 +32,8 @@ type Instance struct {
 	variant  *envspec.AndroidOptions
 	dev      *androiddev.Device
 	writable bool // read-only multi-instance boots cannot save snapshots
+	emuLog   *syncBuffer
+	exited   <-chan error
 
 	mu        sync.Mutex
 	destroyed bool
@@ -95,8 +98,9 @@ func (i *Instance) Dispose(ctx context.Context, op adapter.OpContext, disp adapt
 	}
 }
 
-// destroy closes the device's challenge servers, kills the emulator
-// and frees the port.
+// destroy closes the device's challenge servers, requests a graceful
+// emulator shutdown (avoiding qcow2/lockfile corruption on writable AVDs),
+// escalates to bottom-up tree kill if needed, and frees the port.
 func (i *Instance) destroy(ctx context.Context) error {
 	i.mu.Lock()
 	if i.destroyed {
@@ -106,9 +110,41 @@ func (i *Instance) destroy(ctx context.Context) error {
 	i.destroyed = true
 	i.mu.Unlock()
 	_ = i.dev.CloseChallenges()
-	_, _ = i.ad.emu(ctx, i.serial, "kill")
-	if p := emulatorProcess(i.pid, i.port); p != nil {
-		killTree(p)
+	killCtx, killCancel := context.WithTimeout(ctx, 5*time.Second)
+	_, _ = i.ad.emu(killCtx, i.serial, "kill")
+	killCancel()
+
+	// Give QEMU a brief window to flush and exit cleanly before SIGKILL.
+	waitClean := func(limit time.Duration) bool {
+		if i.exited != nil {
+			select {
+			case <-i.exited:
+				return i.ad.findProcess(i.pid, i.port, i.avd) == nil
+			case <-time.After(limit):
+				return i.ad.findProcess(i.pid, i.port, i.avd) == nil
+			case <-ctx.Done():
+				return i.ad.findProcess(i.pid, i.port, i.avd) == nil
+			}
+		}
+		deadline := time.Now().Add(limit)
+		for time.Now().Before(deadline) {
+			if i.ad.findProcess(i.pid, i.port, i.avd) == nil {
+				return true
+			}
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+		return i.ad.findProcess(i.pid, i.port, i.avd) == nil
+	}
+
+	if !waitClean(5 * time.Second) {
+		if p := i.ad.findProcess(i.pid, i.port, i.avd); p != nil {
+			killTree(p)
+			_ = waitClean(2 * time.Second)
+		}
 	}
 	i.ad.freePort(i.port)
 	i.dropCache()
@@ -164,6 +200,10 @@ func (i *Instance) Save(ctx context.Context, op adapter.OpContext, name string) 
 
 // Load implements adapter.Snapshotter.
 func (i *Instance) Load(ctx context.Context, op adapter.OpContext, name string) error {
+	if !i.writable {
+		return withHint(fmt.Errorf("snapshot load is disabled on read-only multi-instance boots"),
+			"provision with params {\"avd.writable\": \"true\"} for snapshots: the emulator refuses both saving and loading one on a -read-only boot")
+	}
 	_, err := i.ad.emu(ctx, i.serial, "avd snapshot load "+name)
 	return err
 }
@@ -198,13 +238,55 @@ func parseSnapshotList(out string) []string {
 	return names
 }
 
-// Reset closes the lease's challenge servers and restores the clean
-// snapshot (warm-pool reuse), so nothing leaks into the next lease.
+// Reset returns the emulator to a clean baseline for reuse (warm pool or
+// explicit reset). Writable instances reload the "clean" QEMU snapshot and
+// reconcile device transport + guest clock + managed components. Read-only
+// multi-instance boots cannot load snapshots via console, so they perform a
+// fast in-guest reset (uninstall non-baseline 3rd-party packages, wipe
+// workspace/staging, re-condition UI and verify components).
 func (i *Instance) Reset(ctx context.Context, op adapter.OpContext) error {
-	if err := i.dev.CloseChallenges(); err != nil {
-		return err
+	_ = i.dev.DetachCleanup(ctx)
+	if i.writable {
+		if err := i.Load(ctx, op, "clean"); err != nil {
+			return err
+		}
+		if err := androiddev.WaitDevice(ctx, i.ad.transport(), i.serial, time.Minute); err != nil {
+			return fmt.Errorf("android: device did not come online after snapshot load: %w", err)
+		}
+		// Resync guest clock (stale snapshot clocks break TLS validation).
+		if i.dev.Rooted() {
+			_, _, _ = i.dev.RootShell(ctx, fmt.Sprintf("date -u @%d >/dev/null 2>&1 || true", time.Now().Unix()))
+		}
+		for _, name := range []string{"adb", "root", "frida", "proxy-ca"} {
+			_ = i.EnsureComponent(ctx, name)
+		}
+		return nil
 	}
-	return i.Load(ctx, op, "clean")
+	// Fast read-only reset: verify adb is alive, clean workspace and
+	// uninstall any 3rd-party packages added after the clean snapshot.
+	if err := i.dev.Health(ctx); err != nil {
+		return fmt.Errorf("android: read-only reset health check failed: %w", err)
+	}
+	resetScript := `
+rm -rf /data/local/tmp/work /data/local/tmp/craggy-install-*.apk 2>/dev/null || true
+mkdir -p /data/local/tmp/work
+if [ -f /data/local/tmp/.craggy-baseline-pkgs ]; then
+  for line in $(pm list packages -3 2>/dev/null); do
+    pkg=${line#package:}
+    if [ -n "$pkg" ] && ! grep -Fxq "$line" /data/local/tmp/.craggy-baseline-pkgs; then
+      pm uninstall "$pkg" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+`
+	if out, code, err := i.dev.Shell(ctx, resetScript); err != nil || code != 0 {
+		return fmt.Errorf("android: read-only reset failed (exit %d): %s: %w", code, strings.TrimSpace(out), err)
+	}
+	_ = i.dev.ConditionUI(ctx)
+	for _, name := range []string{"adb", "root", "frida", "proxy-ca"} {
+		_ = i.EnsureComponent(ctx, name)
+	}
+	return nil
 }
 
 // --- CredInjector ---

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -23,15 +24,29 @@ const (
 	portLast  = 5584
 )
 
-func (d *Adapter) allocPort(envID string) (int, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.ports == nil {
-		d.ports = map[int]string{}
+func (d *Adapter) grpcBase() int {
+	if d.GRPCBase > 0 {
+		return d.GRPCBase
 	}
-	// Also avoid serials adb already reports.
+	return 8554
+}
+
+func tcpPortAvailable(port int) bool {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+func (d *Adapter) allocPort(ctx context.Context, envID string) (int, error) {
+	// Query adb outside d.mu so a stalled adb server cannot deadlock the adapter.
 	inUse := map[int]bool{}
-	if devs, err := d.transport().Devices(context.Background()); err == nil {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	devs, err := d.transport().Devices(probeCtx)
+	cancel()
+	if err == nil {
 		for _, dev := range devs {
 			if strings.HasPrefix(dev.Serial, "emulator-") {
 				if n, err := strconv.Atoi(strings.TrimPrefix(dev.Serial, "emulator-")); err == nil {
@@ -40,11 +55,22 @@ func (d *Adapter) allocPort(envID string) (int, error) {
 			}
 		}
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ports == nil {
+		d.ports = map[int]string{}
+	}
+	base := d.grpcBase()
 	for p := portFirst; p <= portLast; p += 2 {
-		if d.ports[p] == "" && !inUse[p] {
-			d.ports[p] = envID
-			return p, nil
+		if d.ports[p] != "" || inUse[p] {
+			continue
 		}
+		grpc := base + (p-portFirst)/2
+		if !tcpPortAvailable(p) || !tcpPortAvailable(p+1) || !tcpPortAvailable(grpc) {
+			continue
+		}
+		d.ports[p] = envID
+		return p, nil
 	}
 	return 0, fmt.Errorf("android: no free emulator console port in %d-%d", portFirst, portLast)
 }
@@ -52,6 +78,14 @@ func (d *Adapter) allocPort(envID string) (int, error) {
 func (d *Adapter) freePort(p int) {
 	d.mu.Lock()
 	delete(d.ports, p)
+	d.mu.Unlock()
+}
+
+func (d *Adapter) freePortForEnv(p int, envID string) {
+	d.mu.Lock()
+	if envID == "" || d.ports[p] == envID {
+		delete(d.ports, p)
+	}
 	d.mu.Unlock()
 }
 
@@ -117,16 +151,16 @@ func windowArgs(foreground bool) []string {
 
 // bootEmulator launches one emulator process and waits for boot_completed.
 func (d *Adapter) bootEmulator(ctx context.Context, envID, avdName string, s envspec.Spec, bo bootOptions, progress func(envspec.Progress)) (*Instance, error) {
-	port, err := d.allocPort(envID)
+	port, err := d.allocPort(ctx, envID)
 	if err != nil {
 		return nil, err
 	}
 	serial := fmt.Sprintf("emulator-%d", port)
-	grpc := d.GRPCBase + (port-portFirst)/2
+	grpc := d.grpcBase() + (port-portFirst)/2
 	args := []string{"-avd", avdName}
 	args = append(args, windowArgs(bo.foreground)...)
 	args = append(args,
-		"-no-audio", "-no-boot-anim",
+		"-no-audio", "-no-boot-anim", "-no-metrics",
 		"-gpu", "swiftshader_indirect",
 		"-port", strconv.Itoa(port),
 		"-grpc", strconv.Itoa(grpc),
@@ -178,7 +212,8 @@ func (d *Adapter) bootEmulator(ctx context.Context, envID, avdName string, s env
 
 	o := s.Android
 	inst := &Instance{ad: d, envID: envID, serial: serial, port: port, grpc: grpc,
-		pid: cmd.Process.Pid, avd: avdName, spec: s, variant: o, writable: bo.writable}
+		pid: cmd.Process.Pid, avd: avdName, spec: s, variant: o, writable: bo.writable,
+		emuLog: &emuLog, exited: exited}
 	inst.wire()
 	inst.saveCache()
 
@@ -202,35 +237,60 @@ func (d *Adapter) bootEmulator(ctx context.Context, envID, avdName string, s env
 	return inst, nil
 }
 
-// syncBuffer is a goroutine-safe tail buffer for emulator output.
+// syncBuffer is a goroutine-safe fixed-capacity ring buffer for emulator
+// output (zero allocations once full, avoiding continuous 256 KiB copies
+// across hours of emulator stdout/stderr).
 type syncBuffer struct {
-	mu sync.Mutex
-	b  strings.Builder
+	mu   sync.Mutex
+	buf  []byte
+	pos  int
+	full bool
 }
+
+const syncBufferMax = 256 << 10
 
 func (s *syncBuffer) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	const maxTail = 256 << 10
-	length := len(p)
-	if length >= maxTail {
-		s.b.Reset()
-		_, _ = s.b.Write(p[length-maxTail:])
-		return length, nil
+	orig := len(p)
+	if orig == 0 {
+		return 0, nil
 	}
-	if excess := s.b.Len() + length - maxTail; excess > 0 {
-		current := s.b.String()
-		s.b.Reset()
-		_, _ = s.b.WriteString(current[excess:])
+	if s.buf == nil {
+		s.buf = make([]byte, syncBufferMax)
 	}
-	_, _ = s.b.Write(p)
-	return length, nil
+	if len(p) >= syncBufferMax {
+		copy(s.buf, p[len(p)-syncBufferMax:])
+		s.pos = 0
+		s.full = true
+		return orig, nil
+	}
+	n := copy(s.buf[s.pos:], p)
+	s.pos += n
+	if s.pos == syncBufferMax {
+		s.pos = 0
+		s.full = true
+	}
+	if rem := p[n:]; len(rem) > 0 {
+		copy(s.buf, rem)
+		s.pos = len(rem)
+	}
+	return orig, nil
 }
 
 func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.b.String()
+	if s.buf == nil {
+		return ""
+	}
+	if !s.full {
+		return string(s.buf[:s.pos])
+	}
+	out := make([]byte, syncBufferMax)
+	n := copy(out, s.buf[s.pos:])
+	copy(out[n:], s.buf[:s.pos])
+	return string(out)
 }
 
 // heartbeatEvery is how often a long wait re-reports its stage: well
@@ -277,18 +337,27 @@ func (d *Adapter) waitBootCompleted(ctx context.Context, inst *Instance, deviceT
 		Message: "waiting for sys.boot_completed and the package manager"})
 	defer stop()
 	deadline := time.Now().Add(10 * time.Minute)
+	wait := 250 * time.Millisecond
 	for time.Now().Before(deadline) {
-		out, _, err := d.transport().Run(ctx, inst.serial, "getprop sys.boot_completed")
-		if err == nil && strings.TrimSpace(out) == "1" {
-			// Package manager answering is part of ready.
-			if _, code, err := d.transport().Run(ctx, inst.serial, "pm list packages -f 2>/dev/null | head -1"); err == nil && code == 0 {
-				return nil
-			}
+		// Single bounded probe: check sys.boot_completed and pm path android
+		// (O(1) binder check without pipe exit-code masking).
+		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		out, code, err := d.transport().Run(probeCtx, inst.serial,
+			`[ "$(getprop sys.boot_completed)" = "1" ] && pm path android 2>/dev/null`)
+		cancel()
+		if err == nil && code == 0 && strings.Contains(out, "package:") {
+			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(wait):
+		}
+		if wait < 2*time.Second {
+			wait *= 2
+			if wait > 2*time.Second {
+				wait = 2 * time.Second
+			}
 		}
 	}
 	return fmt.Errorf("android: %s never finished booting", inst.serial)
@@ -316,6 +385,9 @@ func (d *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 		}
 		if o.Image == "" {
 			o.Image = envspec.GoogleAPIs
+		}
+		if o.Root == "" {
+			o.Root = envspec.RootNone
 		}
 	}
 	if o.ABI == "" {
@@ -463,7 +535,7 @@ func (d *Adapter) reopenLive(ctx context.Context, envID string) (*Instance, erro
 	if err != nil {
 		return nil, err
 	}
-	if emulatorProcess(cache.PID, cache.Port) == nil {
+	if d.findProcess(cache.PID, cache.Port, cache.AVD) == nil {
 		_ = os.Remove(d.cachePath(envID))
 		return nil, fmt.Errorf("android: cached emulator for %s is gone", envID)
 	}

@@ -16,14 +16,20 @@ import (
 
 // deviceOf resolves the Android device for an env the caller holds.
 func (s *set) deviceOf(ctx context.Context, envID string) (AndroidDevice, error) {
-	if _, _, err := s.envOwned(ctx, envID); err != nil {
+	info, _, err := s.envOwned(ctx, envID)
+	if err != nil {
 		return nil, err
+	}
+	if info.Kind != envspec.Android {
+		return nil, &agentError{Code: "unavailable",
+			Message: fmt.Sprintf("%s is not an Android environment (kind %s)", envID, info.Kind),
+			Hint:    `env.provision {"profile":"android"}`}
 	}
 	dev, err := s.deps.Manager.Android(envID)
 	if err != nil {
 		return nil, &agentError{Code: "unavailable",
-			Message: fmt.Sprintf("%s is not an Android environment", envID),
-			Hint:    `env.provision {"profile":"android"}`}
+			Message: fmt.Sprintf("android device %s unavailable: %s", envID, trimStack(err.Error())),
+			Hint:    "env.get shows the environment's state and component health"}
 	}
 	return dev, nil
 }
@@ -51,11 +57,12 @@ func (s *set) buildAndroid() []capability {
 					if err != nil {
 						return err
 					}
-					apk, err := firstFile(ctx, src)
+					rc, err := openFirstFile(ctx, src)
 					if err != nil {
 						return err
 					}
-					return dev.Install(ctx, bytes.NewReader(apk), in.Replace)
+					defer rc.Close()
+					return dev.Install(ctx, rc, in.Replace)
 				})
 				if err != nil {
 					return nil, err
@@ -159,8 +166,13 @@ func (s *set) buildAndroid() []capability {
 				if err := decode(call, &in); err != nil {
 					return nil, err
 				}
-				params, _ := json.Marshal(map[string]any{"script": in.Script, "package": in.Package, "process": in.Process, "spawn": in.Spawn,
-					"checkpoint_interval_ms": in.CheckpointIntervalMS})
+				params, _ := json.Marshal(envspec.FridaParams{
+					Script:               in.Script,
+					Package:              in.Package,
+					Process:              in.Process,
+					Spawn:                in.Spawn,
+					CheckpointIntervalMS: in.CheckpointIntervalMS,
+				})
 				pin, err := s.pinStream(ctx, in.Env, "android.frida@1", params)
 				if err != nil {
 					return nil, err
@@ -190,7 +202,7 @@ type signalsQueryIn struct {
 	WaitSeconds int            `json:"wait_seconds,omitempty" jsonschema:"signals.tail only: how long to wait, at most 60"`
 }
 
-func (in signalsQueryIn) window() (sel envspec.Selector, from, to time.Time) {
+func (in signalsQueryIn) window() (sel envspec.Selector, from, to time.Time, err error) {
 	sel = envspec.Selector{Streams: in.Streams, Sources: in.Sources, Collectors: in.Collectors}
 	if in.Env != "" {
 		sel.Sources = append(sel.Sources, in.Env)
@@ -199,26 +211,42 @@ func (in signalsQueryIn) window() (sel envspec.Selector, from, to time.Time) {
 	from, to = time.Time{}, now
 	switch {
 	case in.From != "":
-		if t, err := time.Parse(time.RFC3339, in.From); err == nil {
-			from = t
+		t, perr := time.Parse(time.RFC3339, in.From)
+		if perr != nil {
+			return sel, from, to, &agentError{Code: "invalid",
+				Message: fmt.Sprintf("invalid from timestamp %q: %v", in.From, perr),
+				Hint:    "use RFC3339, e.g. 2026-01-01T00:00:00Z"}
 		}
+		from = t
 	case in.FromAgo != "":
-		if d, err := time.ParseDuration(in.FromAgo); err == nil {
-			from = now.Add(-d)
+		d, perr := time.ParseDuration(in.FromAgo)
+		if perr != nil || d < 0 {
+			return sel, from, to, &agentError{Code: "invalid",
+				Message: fmt.Sprintf("invalid from_ago duration %q", in.FromAgo),
+				Hint:    "use a non-negative Go duration like 2m or 30s"}
 		}
+		from = now.Add(-d)
 	case in.Within != "":
-		if d, err := time.ParseDuration(in.Within); err == nil {
-			from = now.Add(-d)
+		d, perr := time.ParseDuration(in.Within)
+		if perr != nil || d < 0 {
+			return sel, from, to, &agentError{Code: "invalid",
+				Message: fmt.Sprintf("invalid within duration %q", in.Within),
+				Hint:    "use a non-negative Go duration like 15m"}
 		}
+		from = now.Add(-d)
 	default:
 		from = now.Add(-15 * time.Minute)
 	}
 	if in.To != "" {
-		if t, err := time.Parse(time.RFC3339, in.To); err == nil {
-			to = t
+		t, perr := time.Parse(time.RFC3339, in.To)
+		if perr != nil {
+			return sel, from, to, &agentError{Code: "invalid",
+				Message: fmt.Sprintf("invalid to timestamp %q: %v", in.To, perr),
+				Hint:    "use RFC3339, e.g. 2026-01-01T00:00:00Z"}
 		}
+		to = t
 	}
-	return sel, from, to
+	return sel, from, to, nil
 }
 
 // noSignalsSource matches no real source; used when scoping leaves a
@@ -322,7 +350,7 @@ func eventsOut(evs []envspec.SignalEvent, offset, limit int, q envspec.Quality) 
 	if len(page) > limit {
 		page = page[:limit]
 	}
-	var items []map[string]any
+	items := []map[string]any{}
 	for _, ev := range page {
 		items = append(items, map[string]any{
 			"stream": ev.Stream, "source": ev.Source, "seq": ev.Seq,
@@ -347,7 +375,12 @@ func (s *set) buildSignals() []capability {
 				if err := decode(call, &in); err != nil {
 					return nil, err
 				}
-				var streams []map[string]any
+				if in.Env != "" {
+					if _, _, err := s.envOwned(ctx, in.Env); err != nil {
+						return nil, err
+					}
+				}
+				streams := []map[string]any{}
 				for _, d := range s.deps.Manager.Streams(in.Env) {
 					m := map[string]any{"stream": d.Stream, "description": d.Description, "cost": d.Cost, "bytes": d.Bytes}
 					if in.Env != "" {
@@ -381,7 +414,10 @@ func (s *set) buildSignals() []capability {
 				if err := decode(call, &in); err != nil {
 					return nil, err
 				}
-				sel, from, to := in.window()
+				sel, from, to, err := in.window()
+				if err != nil {
+					return nil, err
+				}
 				sel, allowed, err := s.scopeSignals(ctx, sel)
 				if err != nil {
 					return nil, err
@@ -408,7 +444,10 @@ func (s *set) buildSignals() []capability {
 				if err := decode(call, &in); err != nil {
 					return nil, err
 				}
-				sel, _, _ := in.window()
+				sel, _, _, err := in.window()
+				if err != nil {
+					return nil, err
+				}
 				sel, allowed, err := s.scopeSignals(ctx, sel)
 				if err != nil {
 					return nil, err
@@ -502,17 +541,32 @@ func (s *set) buildSignals() []capability {
 				if err := decode(call, &in); err != nil {
 					return nil, err
 				}
-				sel, from, to := in.window()
-				sel, _, err := s.scopeSignals(ctx, sel)
+				sel, from, to, err := in.window()
+				if err != nil {
+					return nil, err
+				}
+				sel, _, err = s.scopeSignals(ctx, sel)
 				if err != nil {
 					return nil, err
 				}
 				if in.Before != "" || in.After != "" {
 					now := time.Now()
-					if d, err := time.ParseDuration(in.Before); err == nil {
+					if in.Before != "" {
+						d, perr := time.ParseDuration(in.Before)
+						if perr != nil || d < 0 {
+							return nil, &agentError{Code: "invalid",
+								Message: fmt.Sprintf("invalid before duration %q", in.Before),
+								Hint:    "use a non-negative Go duration like 2m"}
+						}
 						from = now.Add(-d)
 					}
-					if d, err := time.ParseDuration(in.After); err == nil {
+					if in.After != "" {
+						d, perr := time.ParseDuration(in.After)
+						if perr != nil || d < 0 {
+							return nil, &agentError{Code: "invalid",
+								Message: fmt.Sprintf("invalid after duration %q", in.After),
+								Hint:    "use a non-negative Go duration like 30s"}
+						}
 						to = now.Add(d)
 					}
 				}
@@ -522,7 +576,8 @@ func (s *set) buildSignals() []capability {
 				}
 				defer capObj.Close()
 				out := map[string]any{"capture": capObj.ID()}
-				if evs, _, err := capObj.Events(); err == nil {
+				evs, q, evsErr := capObj.Events()
+				if evsErr == nil {
 					if notes := s.coverageNotes(sel, from, to, evs); len(notes) > 0 {
 						out["notes"] = notes
 					}
@@ -545,7 +600,6 @@ func (s *set) buildSignals() []capability {
 					}
 					out["artifact"] = refs[name].ID
 				} else {
-					evs, q, _ := capObj.Events()
 					out["events"] = len(evs)
 					out["loss_free"] = q.LossFree()
 				}
@@ -617,6 +671,10 @@ func (s *set) buildRules() []capability {
 				if err := decode(call, &in); err != nil {
 					return nil, err
 				}
+				owner, err := s.owner(ctx)
+				if err != nil {
+					return nil, err
+				}
 				// The host stores the source as an artifact first;
 				// without a bridge a content digest is the code ref.
 				codeRef := "sha256:rule-" + shortDigest(in.Source)
@@ -638,9 +696,7 @@ func (s *set) buildRules() []capability {
 				if err != nil {
 					return nil, &agentError{Code: "invalid", Message: err.Error(), Hint: "fix the rule and load again; the running version was left in place"}
 				}
-				if owner, oerr := s.owner(ctx); oerr == nil {
-					s.recordRule(id, owner)
-				}
+				s.recordRule(id, owner)
 				return map[string]any{"rule_instance": id, "code_ref": codeRef}, nil
 			}},
 		{Name: "rules.unload", Version: 1, Effects: "mutating", Tags: []string{"agent"},
@@ -661,7 +717,7 @@ func (s *set) buildRules() []capability {
 				s.mu.Lock()
 				recOwner, recorded := s.ruleOwners[in.RuleInstance]
 				s.mu.Unlock()
-				if recorded && !sameOwner(owner, recOwner) {
+				if !recorded || !sameOwner(owner, recOwner) {
 					return nil, &agentError{Code: "not_found",
 						Message: fmt.Sprintf("rule instance %s is not among yours", in.RuleInstance),
 						Hint:    "rules.list shows the rules you loaded"}
@@ -684,7 +740,7 @@ func (s *set) buildRules() []capability {
 					return nil, err
 				}
 				mine, _ := s.ownedRules(owner)
-				var out []map[string]any
+				out := []map[string]any{}
 				for _, ri := range s.deps.Manager.ListRules() {
 					if !mine[ri.Instance] {
 						continue
@@ -715,9 +771,13 @@ func (s *set) buildRules() []capability {
 				}
 				within := 10 * time.Minute
 				if in.Within != "" {
-					if d, err := time.ParseDuration(in.Within); err == nil {
-						within = d
+					d, perr := time.ParseDuration(in.Within)
+					if perr != nil || d <= 0 {
+						return nil, &agentError{Code: "invalid",
+							Message: fmt.Sprintf("invalid within duration %q", in.Within),
+							Hint:    "use a positive Go duration like 10m"}
 					}
+					within = d
 				}
 				sel := envspec.Selector{}
 				if in.Env != "" {
@@ -737,7 +797,7 @@ func (s *set) buildRules() []capability {
 				if err != nil {
 					return nil, &agentError{Code: "invalid", Message: err.Error()}
 				}
-				var trigs []map[string]any
+				trigs := []map[string]any{}
 				for _, t := range res.Triggers {
 					trigs = append(trigs, map[string]any{"kind": t.Kind, "time": t.Time.Format(time.RFC3339), "data": t.Data})
 				}
@@ -769,17 +829,39 @@ func (s *set) buildRules() []capability {
 				if in.Rule != "" && !myNames[in.Rule] {
 					return map[string]any{"triggers": []map[string]any{}}, nil
 				}
-				ts, err := s.deps.Manager.WaitRuleTriggers(ctx, in.Rule, time.Duration(wait)*time.Second)
-				if err != nil {
-					return nil, err
-				}
-				var out []map[string]any
-				for _, t := range ts {
-					if !myNames[t.Rule] {
-						continue
+				deadline := time.Now().Add(time.Duration(wait) * time.Second)
+				out := []map[string]any{}
+				for {
+					rem := time.Until(deadline)
+					if rem <= 0 {
+						break
 					}
-					out = append(out, map[string]any{"rule": t.Rule, "kind": t.Kind, "time": t.Time.Format(time.RFC3339),
-						"data": t.Data, "capture": t.CaptureID})
+					ts, err := s.deps.Manager.WaitRuleTriggers(ctx, in.Rule, rem)
+					if err != nil {
+						return nil, err
+					}
+					for _, t := range ts {
+						if !myNames[t.Rule] {
+							continue
+						}
+						out = append(out, map[string]any{"rule": t.Rule, "kind": t.Kind, "time": t.Time.Format(time.RFC3339),
+							"data": t.Data, "capture": t.CaptureID})
+					}
+					if len(out) > 0 || len(ts) == 0 {
+						break
+					}
+					pause := 100 * time.Millisecond
+					if left := time.Until(deadline); left < pause {
+						pause = left
+					}
+					if pause <= 0 {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(pause):
+					}
 				}
 				return map[string]any{"triggers": out}, nil
 			}},

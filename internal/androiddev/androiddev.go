@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -85,6 +86,21 @@ func (t ClientTransport) Version(ctx context.Context) (string, error) {
 // Emu forwards the emulator console (androidemu asserts this).
 func (t ClientTransport) Emu(ctx context.Context, serial, cmd string) (string, error) {
 	return t.C.Emu(ctx, serial, cmd)
+}
+
+// StartServer restarts the local adb server (optional transport capability).
+func (t ClientTransport) StartServer(ctx context.Context) error {
+	return t.C.StartServer(ctx)
+}
+
+// ReconnectSerial asks adb to reconnect one device without affecting others.
+func (t ClientTransport) ReconnectSerial(ctx context.Context, serial string) error {
+	return t.C.ReconnectSerial(ctx, serial)
+}
+
+// ReconnectOffline asks adb to reset offline transports without killing adb.
+func (t ClientTransport) ReconnectOffline(ctx context.Context) error {
+	return t.C.ReconnectOffline(ctx)
 }
 
 // Config parameterises one Device.
@@ -197,6 +213,8 @@ func adbQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`)
 // it is a ShellSession.
 type guestProc = ShellSession
 
+var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // ExecArgv runs argv in the guest. user "root" wraps for root; dir is
 // resolved against the workspace when relative; env entries prefix
 // the command. This is the one exec path: adapter Executor impls and
@@ -204,6 +222,11 @@ type guestProc = ShellSession
 func (d *Device) ExecArgv(ctx context.Context, argv []string, user, dir string, env map[string]string, stdin io.Reader, timeout time.Duration) (*guestProc, error) {
 	if len(argv) == 0 {
 		return nil, fmt.Errorf("android: empty argv")
+	}
+	for k := range env {
+		if !envKeyPattern.MatchString(k) {
+			return nil, fmt.Errorf("android: invalid environment variable name %q", k)
+		}
 	}
 	cmdline := d.commandLine(argv, user, dir, env)
 	execCtx := ctx
@@ -223,6 +246,8 @@ func (d *Device) ExecArgv(ctx context.Context, argv []string, user, dir string, 
 			_, _ = io.Copy(p.Stdin, stdin)
 			_ = p.Stdin.Close()
 		}()
+	} else {
+		_ = p.Stdin.Close()
 	}
 	wait := func() (int, error) {
 		code, err := p.Wait()
@@ -231,7 +256,13 @@ func (d *Device) ExecArgv(ctx context.Context, argv []string, user, dir string, 
 		}
 		return code, err
 	}
-	return &guestProc{Stdout: p.Stdout, Stderr: p.Stderr, Stdin: p.Stdin, Wait: wait, Kill: p.Kill}, nil
+	kill := func() error {
+		if cancel != nil {
+			cancel()
+		}
+		return p.Kill()
+	}
+	return &guestProc{Stdout: p.Stdout, Stderr: p.Stderr, Stdin: p.Stdin, Wait: wait, Kill: kill}, nil
 }
 
 func (d *Device) commandLine(argv []string, user, dir string, env map[string]string) string {
@@ -277,6 +308,12 @@ func (d *Device) Health(ctx context.Context) error {
 func (d *Device) NotePackageStart(pkg string, at time.Time) {
 	d.mu.Lock()
 	d.pkgStarts[pkg] = at
+	cutoff := at.Add(-10 * time.Minute)
+	for k, t := range d.pkgStarts {
+		if t.Before(cutoff) {
+			delete(d.pkgStarts, k)
+		}
+	}
 	d.mu.Unlock()
 }
 
@@ -309,7 +346,8 @@ func (d *Device) DetachCleanup(ctx context.Context) error {
 	}
 	if owned {
 		name := fridaName(d.cfg.Frida, d.nameSeed())
-		if _, _, err := d.Shell(ctx, d.RootCmd("pkill -f "+name)); err != nil && firstErr == nil {
+		killCmd := fmt.Sprintf("pids=$(pidof %s 2>/dev/null); [ -n \"$pids\" ] && kill $pids 2>/dev/null || true", adbQuote(name))
+		if _, _, err := d.Shell(ctx, d.RootCmd(killCmd)); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

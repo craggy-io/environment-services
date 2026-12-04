@@ -7,6 +7,7 @@ package hostmon
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,15 +45,21 @@ type Monitor struct {
 	pressure    bool
 	dockerMemMB int64
 	dockerCPUs  int
+
+	sampleMu       sync.Mutex
+	procs          map[int32]*process.Process
+	capFreeReserve bool // cap default OS free-RAM headroom to 4 GiB on large hosts
 }
 
 // New builds a Monitor. Start begins sampling.
 func New(cfg Config) *Monitor {
+	capFree := false
 	if cfg.Interval <= 0 {
 		cfg.Interval = time.Second
 	}
 	if cfg.ReservePct == 0 {
 		cfg.ReservePct = 0.25
+		capFree = true
 	}
 	if cfg.ReserveCPUs == 0 {
 		cfg.ReserveCPUs = 2
@@ -63,7 +70,7 @@ func New(cfg Config) *Monitor {
 	if cfg.PressureFor == 0 {
 		cfg.PressureFor = 10 * time.Second
 	}
-	return &Monitor{cfg: cfg}
+	return &Monitor{cfg: cfg, procs: map[int32]*process.Process{}, capFreeReserve: capFree}
 }
 
 // Start samples until ctx ends. The first sample is taken synchronously.
@@ -93,7 +100,7 @@ func (m *Monitor) Sample() error {
 			return err
 		}
 	} else {
-		snap = sampleSystem(m.cfg.Paths)
+		snap = m.sampleSystem(m.cfg.Paths)
 	}
 	m.mu.Lock()
 	snap.DockerMemTotalMB = m.dockerMemMB
@@ -156,7 +163,15 @@ func (m *Monitor) HostCapacity() envspec.HostCapacity {
 		return envspec.HostCapacity{}
 	}
 	budget := int64(float64(s.MemTotalMB) * (1 - m.cfg.ReservePct))
-	free := s.MemFreeMB - int64(float64(s.MemTotalMB)*m.cfg.ReservePct)
+	freeReserve := int64(float64(s.MemTotalMB) * m.cfg.ReservePct)
+	// On large-RAM workstations (64-128 GiB), a flat 25% free-RAM reserve
+	// withholds 16-32 GiB of physically free RAM and blocks even tiny envs.
+	// Cap the default OS headroom at 4 GiB while honoring explicit ReservePct.
+	const defaultMaxFreeReserveMB = 4096
+	if m.capFreeReserve && freeReserve > defaultMaxFreeReserveMB {
+		freeReserve = defaultMaxFreeReserveMB
+	}
+	free := s.MemFreeMB - freeReserve
 	if free < 0 {
 		free = 0
 	}
@@ -197,11 +212,23 @@ func (m *Monitor) Pressure() bool {
 	return m.pressure
 }
 
-func sampleSystem(paths []string) envspec.HostSnapshot {
+var (
+	cpuCountOnce sync.Once
+	cachedCPUs   int
+)
+
+func logicalCPUCount() int {
+	cpuCountOnce.Do(func() {
+		if n, err := cpu.Counts(true); err == nil {
+			cachedCPUs = n
+		}
+	})
+	return cachedCPUs
+}
+
+func (m *Monitor) sampleSystem(paths []string) envspec.HostSnapshot {
 	snap := envspec.HostSnapshot{Time: time.Now(), DiskFreeMB: map[string]int64{}}
-	if n, err := cpu.Counts(true); err == nil {
-		snap.CPUs = n
-	}
+	snap.CPUs = logicalCPUCount()
 	if pcts, err := cpu.Percent(0, false); err == nil && len(pcts) > 0 {
 		snap.CPUPercent = pcts[0]
 	}
@@ -219,30 +246,46 @@ func sampleSystem(paths []string) envspec.HostSnapshot {
 		}
 	}
 	if procs, err := process.Processes(); err == nil {
+		m.sampleMu.Lock()
+		if m.procs == nil {
+			m.procs = map[int32]*process.Process{}
+		}
+		seen := make(map[int32]struct{})
 		for _, p := range procs {
 			name, err := p.Name()
-			if err != nil {
+			if err != nil || !isQemu(name) {
 				continue
 			}
-			if name == "qemu-system-x86_64.exe" || name == "qemu-system-x86_64" ||
-				name == "emulator.exe" || name == "crashpad_handler.exe" {
-				if !isQemu(name) {
-					continue
+			cached := p
+			if prev, ok := m.procs[p.Pid]; ok {
+				ctPrev, e1 := prev.CreateTime()
+				ctCur, e2 := p.CreateTime()
+				if e1 == nil && e2 == nil && ctPrev == ctCur {
+					cached = prev
 				}
-				load := envspec.ProcLoad{PID: p.Pid, Name: name}
-				if pct, err := p.CPUPercent(); err == nil {
-					load.CPUPercent = pct
-				}
-				if mi, err := p.MemoryInfo(); err == nil && mi != nil {
-					load.RSSMB = int64(mi.RSS >> 20)
-				}
-				snap.Emulators = append(snap.Emulators, load)
+			}
+			m.procs[p.Pid] = cached
+			seen[p.Pid] = struct{}{}
+			load := envspec.ProcLoad{PID: cached.Pid, Name: name}
+			if pct, err := cached.CPUPercent(); err == nil {
+				load.CPUPercent = pct
+			}
+			if mi, err := cached.MemoryInfo(); err == nil && mi != nil {
+				load.RSSMB = int64(mi.RSS >> 20)
+			}
+			snap.Emulators = append(snap.Emulators, load)
+		}
+		for pid := range m.procs {
+			if _, ok := seen[pid]; !ok {
+				delete(m.procs, pid)
 			}
 		}
+		m.sampleMu.Unlock()
 	}
 	return snap
 }
 
 func isQemu(name string) bool {
-	return len(name) >= 4 && name[:4] == "qemu"
+	low := strings.ToLower(name)
+	return strings.HasPrefix(low, "qemu-system-") || strings.HasPrefix(low, "qemu-")
 }

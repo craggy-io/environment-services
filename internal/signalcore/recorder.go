@@ -34,6 +34,7 @@ type collectorRestart struct {
 }
 
 type storedEvent struct {
+	id             uint64
 	ev             envspec.SignalEvent
 	raw            json.RawMessage // marshalled envelope (Data as JSON)
 	containsSecret bool
@@ -47,15 +48,31 @@ type segment struct {
 	count          int
 }
 
+var zstdEncPool = sync.Pool{
+	New: func() any {
+		zw, err := zstd.NewWriter(nil)
+		if err != nil {
+			return nil
+		}
+		return zw
+	},
+}
+
 // Recorder is a subscriber to every running collector (fed by the hub). It
 // keeps a per-stream ring in memory, spills older events to zstd segments,
 // and answers Range queries and Captures over both.
 type Recorder struct {
-	cfg   RecorderConfig
-	mu    sync.Mutex
-	rings map[ringKey][]storedEvent
-	bytes map[ringKey]int64
-	segs  map[ringKey][]segment
+	cfg     RecorderConfig
+	spillMu sync.Mutex // serializes disk spills; lock order is always spillMu -> mu
+	mu      sync.Mutex
+	nextID  uint64
+	rings   map[ringKey][]storedEvent
+	bytes   map[ringKey]int64
+	segs    map[ringKey][]segment
+	flushed map[ringKey]uint64 // highest storedEvent.id already committed to segs
+	// in-flight evicted batches currently being compressed/written outside r.mu
+	inflight  map[ringKey]map[uint64][]storedEvent
+	nextBatch uint64
 	// quality tracking per source
 	gaps     map[ringKey][]envspec.Gap
 	lastSeq  map[string]uint64 // collector → seq
@@ -77,9 +94,11 @@ func NewRecorder(cfg RecorderConfig) *Recorder {
 	}
 	r := &Recorder{
 		cfg: cfg, rings: map[ringKey][]storedEvent{}, bytes: map[ringKey]int64{},
-		segs: map[ringKey][]segment{}, gaps: map[ringKey][]envspec.Gap{},
-		lastSeq: map[string]uint64{},
-		skew:    map[string]time.Duration{}, pinned: map[string]*Capture{},
+		segs: map[ringKey][]segment{}, flushed: map[ringKey]uint64{},
+		inflight: map[ringKey]map[uint64][]storedEvent{},
+		gaps:     map[ringKey][]envspec.Gap{},
+		lastSeq:  map[string]uint64{},
+		skew:     map[string]time.Duration{}, pinned: map[string]*Capture{},
 	}
 	if cfg.Dir != "" {
 		r.loadIndex()
@@ -121,6 +140,7 @@ type wireEvent struct {
 	Seq            uint64          `json:"seq"`
 	Time           time.Time       `json:"time"`
 	Data           json.RawMessage `json:"data,omitempty"`
+	IsBytes        bool            `json:"is_bytes,omitempty"`
 	Depth          int             `json:"depth,omitempty"`
 	CodeRef        string          `json:"code_ref,omitempty"`
 	ContainsSecret bool            `json:"contains_secret,omitempty"`
@@ -128,6 +148,7 @@ type wireEvent struct {
 
 func marshalEvent(ev envspec.SignalEvent, containsSecret bool) (storedEvent, error) {
 	var data json.RawMessage
+	_, isBytes := ev.Data.([]byte)
 	if ev.Data != nil {
 		var err error
 		data, err = json.Marshal(ev.Data)
@@ -136,7 +157,7 @@ func marshalEvent(ev envspec.SignalEvent, containsSecret bool) (storedEvent, err
 		}
 	}
 	w := wireEvent{Stream: ev.Stream, Source: ev.Source, Collector: ev.Collector, Seq: ev.Seq,
-		Time: ev.Time, Data: data, Depth: ev.Depth, CodeRef: ev.CodeRef, ContainsSecret: containsSecret}
+		Time: ev.Time, Data: data, IsBytes: isBytes, Depth: ev.Depth, CodeRef: ev.CodeRef, ContainsSecret: containsSecret}
 	raw, err := json.Marshal(w)
 	if err != nil {
 		return storedEvent{}, fmt.Errorf("signalcore: encode event envelope: %w", err)
@@ -152,10 +173,11 @@ func unmarshalWire(raw json.RawMessage) (envspec.SignalEvent, bool, error) {
 	ev := envspec.SignalEvent{Stream: w.Stream, Source: w.Source, Collector: w.Collector, Seq: w.Seq,
 		Time: w.Time, Depth: w.Depth, CodeRef: w.CodeRef}
 	if len(w.Data) > 0 {
-		// Byte streams were marshalled from []byte → JSON string (base64).
-		var b []byte
-		if json.Unmarshal(w.Data, &b) == nil && len(w.Data) > 0 && w.Data[0] == '"' {
-			ev.Data = b
+		if w.IsBytes {
+			var b []byte
+			if json.Unmarshal(w.Data, &b) == nil {
+				ev.Data = b
+			}
 		} else {
 			var m any
 			if json.Unmarshal(w.Data, &m) == nil {
@@ -170,7 +192,6 @@ func (r *Recorder) record(ev envspec.SignalEvent, containsSecret bool) {
 	se, encodeErr := marshalEvent(ev, containsSecret)
 	key := ringKey{ev.Source, ev.Stream}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if last, ok := r.lastSeq[ev.Collector]; ok && ev.Seq > last+1 && ev.Collector != "" {
 		r.gaps[key] = append(r.gaps[key], envspec.Gap{Collector: ev.Collector, FromSeq: last + 1, ToSeq: ev.Seq - 1, To: ev.Time, Reason: "seq-gap"})
 	}
@@ -179,41 +200,128 @@ func (r *Recorder) record(ev envspec.SignalEvent, containsSecret bool) {
 	}
 	if encodeErr != nil {
 		r.noteLossLocked(key, ev, "encoding-failed")
+		r.mu.Unlock()
 		return
 	}
+	r.nextID++
+	se.id = r.nextID
 	r.rings[key] = append(r.rings[key], se)
 	r.bytes[key] += se.size
-	r.evictLocked(key, ev.Time)
-}
-
-func (r *Recorder) evictLocked(key ringKey, now time.Time) {
-	ring := r.rings[key]
-	cutoff := now.Add(-r.cfg.RingWindow)
-	n := 0
-	for n < len(ring) && (ring[n].ev.Time.Before(cutoff) || r.bytes[key]-ring[n].size > r.cfg.RingBytes) {
-		r.bytes[key] -= ring[n].size
-		n++
-	}
-	// Evict strictly while over budget too.
-	for r.bytes[key] > r.cfg.RingBytes && n < len(ring) {
-		r.bytes[key] -= ring[n].size
-		n++
-	}
-	if n == 0 {
+	evicted := r.takeEvictedLocked(key, ev.Time)
+	if len(evicted) == 0 {
+		r.mu.Unlock()
 		return
 	}
-	evicted := ring[:n]
-	r.rings[key] = append([]storedEvent(nil), ring[n:]...)
-	reason := "memory-evicted"
-	if r.cfg.Dir != "" {
-		if err := r.spillLocked(key, evicted); err == nil {
-			return
+	if r.cfg.Dir == "" {
+		for _, event := range evicted {
+			r.noteLossLocked(key, event.ev, "memory-evicted")
 		}
-		reason = "spill-failed"
+		r.mu.Unlock()
+		return
 	}
-	for _, event := range evicted {
-		r.noteLossLocked(key, event.ev, reason)
+	// If everything in evicted was already flushed by Flush(), no spill needed.
+	if evicted[len(evicted)-1].id <= r.flushed[key] {
+		r.mu.Unlock()
+		return
 	}
+	r.nextBatch++
+	bid := r.nextBatch
+	if r.inflight[key] == nil {
+		r.inflight[key] = map[uint64][]storedEvent{}
+	}
+	r.inflight[key][bid] = evicted
+	r.mu.Unlock()
+
+	r.spillMu.Lock()
+	defer r.spillMu.Unlock()
+
+	r.mu.Lock()
+	flushedID := r.flushed[key]
+	r.mu.Unlock()
+
+	var toSpill []storedEvent
+	for _, e := range evicted {
+		if e.id > flushedID {
+			toSpill = append(toSpill, e)
+		}
+	}
+	var (
+		seg      segment
+		spillErr error
+	)
+	if len(toSpill) > 0 {
+		seg, spillErr = r.writeSegment(key, toSpill)
+	}
+
+	r.mu.Lock()
+	if m := r.inflight[key]; m != nil {
+		delete(m, bid)
+		if len(m) == 0 {
+			delete(r.inflight, key)
+		}
+	}
+	if spillErr != nil {
+		for _, event := range toSpill {
+			r.noteLossLocked(key, event.ev, "spill-failed")
+		}
+	} else if len(toSpill) > 0 {
+		r.segs[key] = append(r.segs[key], seg)
+		if lastID := toSpill[len(toSpill)-1].id; lastID > r.flushed[key] {
+			r.flushed[key] = lastID
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *Recorder) takeEvictedLocked(key ringKey, now time.Time) []storedEvent {
+	ring := r.rings[key]
+	if len(ring) == 0 {
+		return nil
+	}
+	cutoff := now.Add(-r.cfg.RingWindow)
+	timeN := 0
+	var timeBytes int64
+	for timeN < len(ring) && ring[timeN].ev.Time.Before(cutoff) {
+		timeBytes += ring[timeN].size
+		timeN++
+	}
+	overBytes := r.bytes[key] > r.cfg.RingBytes
+	n := 0
+	if overBytes {
+		// Evict expired events plus oldest events down to 75% of RingBytes
+		// so steady-state traffic spills in batches rather than 1 event at a time.
+		target := r.cfg.RingBytes * 3 / 4
+		curBytes := r.bytes[key]
+		for n < len(ring) && (n < timeN || curBytes > target) {
+			curBytes -= ring[n].size
+			n++
+		}
+		r.bytes[key] = curBytes
+	} else if timeN > 0 {
+		if r.cfg.Dir == "" {
+			n = timeN
+			r.bytes[key] -= timeBytes
+		} else {
+			// Batch time-only evictions when spilling to disk to avoid 1-event segments.
+			minBatchBytes := r.cfg.RingBytes / 4
+			if minBatchBytes > 64<<10 {
+				minBatchBytes = 64 << 10
+			}
+			if minBatchBytes < 1 {
+				minBatchBytes = 1
+			}
+			if timeN >= 64 || timeBytes >= minBatchBytes {
+				n = timeN
+				r.bytes[key] -= timeBytes
+			}
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	evicted := append([]storedEvent(nil), ring[:n]...)
+	r.rings[key] = append([]storedEvent(nil), ring[n:]...)
+	return evicted
 }
 
 // Losses carry their envelope collector identity. Adjacent losses are merged
@@ -239,34 +347,46 @@ func segDir(base, source, stream string) string {
 	return filepath.Join(base, clean(source), clean(stream))
 }
 
-func (r *Recorder) spillLocked(key ringKey, evs []storedEvent) error {
+func (r *Recorder) writeSegment(key ringKey, evs []storedEvent) (segment, error) {
 	if len(evs) == 0 {
-		return nil
+		return segment{}, nil
 	}
 	dir := segDir(r.cfg.Dir, key.source, key.stream)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return segment{}, err
 	}
 	var buf bytes.Buffer
-	zw, err := zstd.NewWriter(&buf)
-	if err != nil {
-		return err
+	zw, _ := zstdEncPool.Get().(*zstd.Encoder)
+	if zw == nil {
+		var err error
+		zw, err = zstd.NewWriter(&buf)
+		if err != nil {
+			return segment{}, err
+		}
+	} else {
+		zw.Reset(&buf)
 	}
-	defer zw.Close()
+	defer func() {
+		zw.Reset(nil)
+		zstdEncPool.Put(zw)
+	}()
+	nl := []byte{'\n'}
 	for _, e := range evs {
-		buf2 := e.raw
-		if _, err := zw.Write(append(append([]byte(nil), buf2...), '\n')); err != nil {
-			return err
+		if _, err := zw.Write(e.raw); err != nil {
+			return segment{}, err
+		}
+		if _, err := zw.Write(nl); err != nil {
+			return segment{}, err
 		}
 	}
 	if err := zw.Close(); err != nil {
-		return err
+		return segment{}, err
 	}
 	// Time and sequence are not unique across collector instances. Allocate
 	// the file exclusively so equal-timestamp events cannot overwrite a peer.
 	file, err := os.CreateTemp(dir, "segment-*.zst")
 	if err != nil {
-		return err
+		return segment{}, err
 	}
 	zpath := file.Name()
 	metaPath := strings.TrimSuffix(zpath, ".zst") + ".meta.json"
@@ -280,10 +400,10 @@ func (r *Recorder) spillLocked(key ringKey, evs []storedEvent) error {
 	_, writeErr := file.Write(buf.Bytes())
 	closeErr := file.Close()
 	if writeErr != nil {
-		return writeErr
+		return segment{}, writeErr
 	}
 	if closeErr != nil {
-		return closeErr
+		return segment{}, closeErr
 	}
 	from, to := evs[0].ev.Time, evs[0].ev.Time
 	for _, e := range evs[1:] {
@@ -301,30 +421,57 @@ func (r *Recorder) spillLocked(key ringKey, evs []storedEvent) error {
 	}
 	mb, err := json.Marshal(meta)
 	if err != nil {
-		return err
+		return segment{}, err
 	}
 	if err := os.WriteFile(metaPath, mb, 0600); err != nil {
-		return err
+		return segment{}, err
 	}
-	r.segs[key] = append(r.segs[key], segment{path: zpath, from: from,
-		to: to, fromSeq: evs[0].ev.Seq, toSeq: evs[len(evs)-1].ev.Seq, count: len(evs)})
 	complete = true
-	return nil
+	return segment{
+		path: zpath, from: from, to: to,
+		fromSeq: evs[0].ev.Seq, toSeq: evs[len(evs)-1].ev.Seq, count: len(evs),
+	}, nil
 }
 
-// Flush spills every ring to disk (shutdown, tests).
+// Flush spills every ring's unflushed events to disk (shutdown, tests).
 func (r *Recorder) Flush() error {
+	if r.cfg.Dir == "" {
+		return nil
+	}
+	r.spillMu.Lock()
+	defer r.spillMu.Unlock()
+
+	type flushBatch struct {
+		key ringKey
+		evs []storedEvent
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	var batches []flushBatch
 	for key, ring := range r.rings {
-		if len(ring) == 0 || r.cfg.Dir == "" {
-			continue
+		flushedID := r.flushed[key]
+		var toSpill []storedEvent
+		for _, se := range ring {
+			if se.id > flushedID {
+				toSpill = append(toSpill, se)
+			}
 		}
-		if err := r.spillLocked(key, ring); err != nil {
+		if len(toSpill) > 0 {
+			batches = append(batches, flushBatch{key: key, evs: toSpill})
+		}
+	}
+	r.mu.Unlock()
+
+	for _, b := range batches {
+		seg, err := r.writeSegment(b.key, b.evs)
+		if err != nil {
 			return err
 		}
-		// Keep the ring (queries may still need it); mark spilled by
-		// remembering segments — Range dedupes by (collector,seq,time).
+		r.mu.Lock()
+		r.segs[b.key] = append(r.segs[b.key], seg)
+		if lastID := b.evs[len(b.evs)-1].id; lastID > r.flushed[b.key] {
+			r.flushed[b.key] = lastID
+		}
+		r.mu.Unlock()
 	}
 	return nil
 }
@@ -376,6 +523,9 @@ func (r *Recorder) collect(sel envspec.Selector, from, to time.Time) ([]envspec.
 	for k := range r.rings {
 		seen[k] = true
 	}
+	for k := range r.inflight {
+		seen[k] = true
+	}
 	for k := range r.segs {
 		seen[k] = true
 	}
@@ -388,10 +538,23 @@ func (r *Recorder) collect(sel envspec.Selector, from, to time.Time) ([]envspec.
 		}
 	}
 	rings := make(map[ringKey][]storedEvent, len(keys))
+	inflight := make(map[ringKey][]storedEvent, len(keys))
 	segs := make(map[ringKey][]segment, len(keys))
+	flushed := make(map[ringKey]uint64, len(keys))
 	var q envspec.Quality
 	for _, k := range keys {
+		flushed[k] = r.flushed[k]
 		rings[k] = append([]storedEvent(nil), r.rings[k]...)
+		if m := r.inflight[k]; len(m) > 0 {
+			bids := make([]uint64, 0, len(m))
+			for bid := range m {
+				bids = append(bids, bid)
+			}
+			sort.Slice(bids, func(i, j int) bool { return bids[i] < bids[j] })
+			for _, bid := range bids {
+				inflight[k] = append(inflight[k], m[bid]...)
+			}
+		}
 		segs[k] = append([]segment(nil), r.segs[k]...)
 		for _, g := range r.gaps[k] {
 			if g.Collector != "" && len(sel.Collectors) > 0 && !globAny(sel.Collectors, g.Collector) {
@@ -433,11 +596,13 @@ func (r *Recorder) collect(sel envspec.Selector, from, to time.Time) ([]envspec.
 		if !to.IsZero() && ev.Time.After(to) {
 			return
 		}
-		id := fmt.Sprintf("%s/%d/%d", ev.Collector, ev.Seq, ev.Time.UnixNano())
-		if ev.Collector != "" && dedupe[id] {
-			return
+		if ev.Collector != "" {
+			id := fmt.Sprintf("%s/%d/%d", ev.Collector, ev.Seq, ev.Time.UnixNano())
+			if dedupe[id] {
+				return
+			}
+			dedupe[id] = true
 		}
-		dedupe[id] = true
 		if !cs.match(ev) {
 			return
 		}
@@ -447,6 +612,7 @@ func (r *Recorder) collect(sel envspec.Selector, from, to time.Time) ([]envspec.
 		out = append(out, ev)
 	}
 	for _, k := range keys {
+		flushedID := flushed[k]
 		for _, seg := range segs[k] {
 			if !to.IsZero() && seg.from.After(to) || !from.IsZero() && seg.to.Before(from) {
 				continue
@@ -459,14 +625,17 @@ func (r *Recorder) collect(sel envspec.Selector, from, to time.Time) ([]envspec.
 				add(item.ev, item.containsSecret)
 			}
 		}
-		for _, se := range rings[k] {
-			ev, secret, err := unmarshalWire(se.raw)
-			if err != nil {
+		for _, se := range inflight[k] {
+			if se.id <= flushedID {
 				continue
 			}
-			// Ring entries retain their typed Data; prefer it.
-			ev.Data = se.ev.Data
-			add(ev, secret)
+			add(se.ev, se.containsSecret)
+		}
+		for _, se := range rings[k] {
+			if se.id <= flushedID {
+				continue
+			}
+			add(se.ev, se.containsSecret)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
@@ -513,6 +682,28 @@ func (r *Recorder) Latest(source string) time.Time {
 			latest = ring[len(ring)-1].ev.Time
 		}
 	}
+	for k, batches := range r.inflight {
+		if k.source != source {
+			continue
+		}
+		for _, batch := range batches {
+			for _, se := range batch {
+				if se.ev.Time.After(latest) {
+					latest = se.ev.Time
+				}
+			}
+		}
+	}
+	for k, segs := range r.segs {
+		if k.source != source {
+			continue
+		}
+		for _, seg := range segs {
+			if seg.to.After(latest) {
+				latest = seg.to
+			}
+		}
+	}
 	return latest
 }
 
@@ -523,6 +714,9 @@ func (r *Recorder) Stats() []envspec.StreamStats {
 	defer r.mu.Unlock()
 	seen := map[ringKey]bool{}
 	for k := range r.rings {
+		seen[k] = true
+	}
+	for k := range r.inflight {
 		seen[k] = true
 	}
 	for k := range r.segs {
@@ -543,6 +737,11 @@ func (r *Recorder) Stats() []envspec.StreamStats {
 			st.Segments++
 			st.SpilledEvents += seg.count
 			widen(seg.from, seg.to)
+		}
+		for _, batch := range r.inflight[k] {
+			for _, se := range batch {
+				widen(se.ev.Time, se.ev.Time)
+			}
 		}
 		if ring := r.rings[k]; len(ring) > 0 {
 			st.RingEvents = len(ring)

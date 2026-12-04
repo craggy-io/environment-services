@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -345,4 +346,87 @@ func waitGone(t *testing.T, pid int) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("pid %d still alive after dispose", pid)
+}
+
+func TestHostExecDirValidationEnvIsolationAndConcurrentProcs(t *testing.T) {
+	root := t.TempDir()
+	ad := hostenv.Default(filepath.Join(root, "state"), filepath.Join(root, "work"))
+	ctx := context.Background()
+	id := envspec.NewID("env_")
+	op := adapter.OpContext{EnvID: id, Generation: 1}
+
+	// Set a manager-only secret in host env; Host.Env expansion must not leak it.
+	t.Setenv("CRAGGY_SECRET_TEST_LEAK", "top-secret-value")
+	spec := hostSpec()
+	spec.Host = &envspec.HostOptions{
+		Env: map[string]string{
+			"Leaked": "${CRAGGY_SECRET_TEST_LEAK}",
+		},
+	}
+	inst, err := ad.Create(ctx, op, spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = inst.Dispose(ctx, op, adapter.Destroy) }()
+	ex := inst.(adapter.Executor)
+
+	// Invalid / escaping Dir must return an error.
+	if _, err := ex.Exec(ctx, op, adapter.ExecCmd{Argv: echoArgv("nope"), Dir: "../../etc"}); err == nil {
+		t.Fatal("Exec with escaping Dir should return an error")
+	}
+	if _, err := ex.Exec(ctx, op, adapter.ExecCmd{Argv: echoArgv("nope"), Dir: "/etc"}); err == nil {
+		t.Fatal("Exec with absolute non-/work Dir should return an error")
+	}
+
+	// Verify manager secret did not leak into Host.Env expansion and mixed-case key survives.
+	var argv []string
+	if runtime.GOOS == "windows" {
+		argv = []string{"cmd", "/c", "set"}
+	} else {
+		argv = []string{"env"}
+	}
+	p, err := ex.Exec(ctx, op, adapter.ExecCmd{Argv: argv, Env: map[string]string{"MixedCaseKey": "ok"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outBytes, _ := io.ReadAll(p.Stdout)
+	_, _ = io.Copy(io.Discard, p.Stderr)
+	if code, err := p.Wait(); err != nil || code != 0 {
+		t.Fatalf("env cmd failed: code=%d err=%v", code, err)
+	}
+	envOut := string(outBytes)
+	if strings.Contains(envOut, "top-secret-value") {
+		t.Fatalf("Host.Env expanded unfiltered manager secret: %s", envOut)
+	}
+	if !strings.Contains(envOut, "MixedCaseKey=ok") {
+		t.Fatalf("MixedCaseKey casing was not preserved in env output")
+	}
+
+	// Timeout returns DeadlineExceeded cleanly without data race.
+	pt, err := ex.Exec(ctx, op, adapter.ExecCmd{Argv: sleepArgv(), Timeout: 150 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = io.Copy(io.Discard, pt.Stdout) }()
+	go func() { _, _ = io.Copy(io.Discard, pt.Stderr) }()
+	if _, err := pt.Wait(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed out exec err = %v, want DeadlineExceeded", err)
+	}
+
+	// Concurrent Exec calls exercise saveState + unrecordProc under -race.
+	var wg sync.WaitGroup
+	for n := 0; n < 5; n++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, _, code := runCapture(t, inst, echoArgv("race-ok"))
+			if code != 0 || !strings.Contains(out, "race-ok") {
+				t.Errorf("concurrent exec: %q code=%d", out, code)
+			}
+		}()
+	}
+	wg.Wait()
+	if live := inst.(*hostenv.Instance).LiveProcs(); len(live) != 0 {
+		t.Fatalf("exited procs were not pruned: %v", live)
+	}
 }

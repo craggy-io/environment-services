@@ -8,6 +8,7 @@ import (
 	"io"
 	"iter"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
@@ -82,11 +83,23 @@ func (c *Capture) metadata(q envspec.Quality) envspec.RangeMeta {
 //	range.json
 //	<source>/<stream>.jsonl   (event streams)
 //	<source>/<stream>.pcap    (byte streams, chunks concatenated)
-func (c *Capture) Source() envspec.Source { return captureSource{c: c} }
+func (c *Capture) Source() envspec.Source { return &captureSource{c: c} }
 
-type captureSource struct{ c *Capture }
+type captureSource struct {
+	c     *Capture
+	once  sync.Once
+	cache map[string][]byte
+	err   error
+}
 
-func (s captureSource) files() (map[string][]byte, error) {
+func (s *captureSource) files() (map[string][]byte, error) {
+	s.once.Do(func() {
+		s.cache, s.err = s.buildFiles()
+	})
+	return s.cache, s.err
+}
+
+func (s *captureSource) buildFiles() (map[string][]byte, error) {
 	evs, q, err := s.c.Events()
 	if err != nil {
 		return nil, err
@@ -130,7 +143,7 @@ func (s captureSource) files() (map[string][]byte, error) {
 	return files, nil
 }
 
-func (s captureSource) Entries(ctx context.Context) iter.Seq2[envspec.Entry, error] {
+func (s *captureSource) Entries(ctx context.Context) iter.Seq2[envspec.Entry, error] {
 	return func(yield func(envspec.Entry, error) bool) {
 		files, err := s.files()
 		if err != nil {
@@ -150,7 +163,7 @@ func (s captureSource) Entries(ctx context.Context) iter.Seq2[envspec.Entry, err
 	}
 }
 
-func (s captureSource) Open(ctx context.Context, e envspec.Entry) (io.ReadCloser, error) {
+func (s *captureSource) Open(ctx context.Context, e envspec.Entry) (io.ReadCloser, error) {
 	files, err := s.files()
 	if err != nil {
 		return nil, err

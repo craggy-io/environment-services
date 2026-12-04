@@ -133,6 +133,11 @@ type provisionCall struct {
 	done chan struct{}
 }
 
+type driveLock struct {
+	ch   chan struct{}
+	refs int
+}
+
 // Manager owns environments, leases, admission and lifecycle events.
 // Safe for concurrent use. Exactly one controller per Dir (lock file).
 type Manager struct {
@@ -147,7 +152,7 @@ type Manager struct {
 	provisions   map[string]*provisionCall
 	services     map[string]*managedService
 	closed       bool
-	driveLocks   map[string]*sync.Mutex
+	driveLocks   map[string]*driveLock
 	backendStart chan struct{}
 	unwatch      []func()
 	provMu       sync.Mutex // serialises admission + provision insert
@@ -227,7 +232,7 @@ func Open(ctx context.Context, c Config) (*Manager, error) {
 		runtime:      map[string]*runtimeEnv{},
 		provisions:   map[string]*provisionCall{},
 		services:     map[string]*managedService{},
-		driveLocks:   map[string]*sync.Mutex{},
+		driveLocks:   map[string]*driveLock{},
 		warming:      map[string]bool{},
 		backendStart: make(chan struct{}, 1),
 	}
@@ -279,25 +284,64 @@ func Open(ctx context.Context, c Config) (*Manager, error) {
 	m.wg.Add(2)
 	go m.opLoop()
 	go m.actLoop()
-	go m.topUpWarmPools()
+	m.startTopUpWarmPools()
 	return m, nil
+}
+
+func (m *Manager) startTopUpWarmPools() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		m.topUpWarmPools()
+	}()
 }
 
 func (m *Manager) now() time.Time { return m.clock.Now() }
 
-// lockDrive serialises lifecycle drives (acquire/release) per env: the
-// op loop, a synchronous Provision/Release call and recovery must
-// never drive the same env concurrently.
-func (m *Manager) lockDrive(envID string) func() {
+// lockDrive serialises lifecycle drives (acquire/release/reset) per env: the
+// op loop, a synchronous Provision/Release/Reset call and recovery must
+// never drive the same env concurrently. It respects ctx cancellation and
+// cleans up idle entries from m.driveLocks so terminal envs never leak.
+func (m *Manager) lockDrive(ctx context.Context, envID string) (func(), error) {
 	m.mu.Lock()
-	l, ok := m.driveLocks[envID]
+	dl, ok := m.driveLocks[envID]
 	if !ok {
-		l = &sync.Mutex{}
-		m.driveLocks[envID] = l
+		dl = &driveLock{ch: make(chan struct{}, 1)}
+		m.driveLocks[envID] = dl
 	}
+	dl.refs++
 	m.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+
+	select {
+	case dl.ch <- struct{}{}:
+	case <-ctx.Done():
+		m.mu.Lock()
+		dl.refs--
+		if dl.refs == 0 && m.driveLocks[envID] == dl {
+			delete(m.driveLocks, envID)
+		}
+		m.mu.Unlock()
+		return nil, ctx.Err()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-dl.ch
+			m.mu.Lock()
+			dl.refs--
+			if dl.refs == 0 && m.driveLocks[envID] == dl {
+				delete(m.driveLocks, envID)
+			}
+			m.mu.Unlock()
+		})
+	}, nil
 }
 
 // ManagerID returns this manager's identity.
@@ -540,14 +584,11 @@ func (m *Manager) recordCollectorLifecycle(l signalcore.Lifecycle) {
 // observations leave presence unknown and ops pending — absence is
 // never invented.
 func (m *Manager) recover(ctx context.Context) error {
-	rows, err := m.store.ListEnvs()
+	rows, err := m.store.ListLiveEnvs()
 	if err != nil {
 		return err
 	}
 	for _, e := range rows {
-		if e.Phase.Terminal() {
-			continue
-		}
 		ad, ok := m.adapterForEnv(e)
 		if !ok {
 			continue // no adapter this Open; rows stay for a later Open that has one
@@ -617,6 +658,7 @@ func (m *Manager) recoverEnv(ctx context.Context, e store.Env, ad adapter.Adapte
 		case adapter.Absent:
 			_, _ = m.store.MarkFailed(e, "", "environment lost: not found on reconcile", m.now())
 			_, _ = m.endCreds(ctx, e.ID)
+			m.forgetRedactor(e.ID)
 		case adapter.Unknown:
 			_, _ = m.store.SetPresence(e, store.PresenceUnknown, m.now())
 			m.reopenRuntime(ctx, e, ad, ref, obs) // probes keep trying; handles stay fenced by phase+lease
@@ -771,7 +813,13 @@ func (m *Manager) Info(id string) (envspec.Info, error) {
 
 // List returns env infos matching f.
 func (m *Manager) List(f Filter) []envspec.Info {
-	rows, err := m.store.ListEnvs()
+	var rows []store.Env
+	var err error
+	if f.Live {
+		rows, err = m.store.ListLiveEnvs()
+	} else {
+		rows, err = m.store.ListEnvs()
+	}
 	if err != nil {
 		return nil
 	}
@@ -905,14 +953,17 @@ func (m *Manager) closeScope(ctx context.Context, kind, id string) error {
 	if err := m.store.CloseScope(kind, id); err != nil {
 		return err
 	}
-	rows, err := m.store.ListEnvs()
+	if kind == "job" {
+		if err := m.store.DeleteJobBorrows(id); err != nil {
+			return err
+		}
+	}
+	rows, err := m.store.ListLiveEnvs()
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, e := range rows {
-		if kind == "job" {
-			_ = m.store.DropBorrow(e.ID, id)
-		}
 		match := (kind == "session" && e.Owner.Session == id && e.Owner.Job == "") ||
 			(kind == "job" && e.Owner.Job == id)
 		if !match || e.Phase.Terminal() || e.Warm {
@@ -922,10 +973,10 @@ func (m *Manager) closeScope(ctx context.Context, kind, id string) error {
 			continue // reaper finishes once borrows drain and the lease lapses
 		}
 		if err := m.Release(ctx, e.ID); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("release %s: %w", e.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func checkQuotas(quotas []Quota, rows []store.Env, owner envspec.Owner, kind envspec.Kind) error {
@@ -1031,12 +1082,12 @@ func (m *Manager) actLoop() {
 // after the backend returns. Envs an in-flight Provision is driving
 // already retry Open on their own path.
 func (m *Manager) rematerialiseMissing(ctx context.Context) {
-	rows, err := m.store.ListEnvs()
+	rows, err := m.store.ListLiveEnvs()
 	if err != nil {
 		return
 	}
 	for _, e := range rows {
-		if e.Phase.Terminal() || e.Instance == "" || m.refreshRuntimeEnv(e.ID) != nil {
+		if e.Instance == "" || m.refreshRuntimeEnv(e.ID) != nil {
 			continue
 		}
 		m.mu.Lock()
@@ -1093,7 +1144,7 @@ func (m *Manager) reapExpired(ctx context.Context) {
 	if m.cfg.Host != nil && m.cfg.Host.Pressure() {
 		m.reapWarmUnderPressure(ctx)
 	}
-	rows, err := m.store.ListEnvs()
+	rows, err := m.store.ListLiveEnvs()
 	if err != nil {
 		return
 	}
@@ -1104,7 +1155,7 @@ func (m *Manager) reapExpired(ctx context.Context) {
 		bs, _ := m.store.Borrows(e.ID)
 		live := 0
 		for _, b := range bs {
-			if !b.Expires.IsZero() && now.After(b.Expires) {
+			if !b.Expires.IsZero() && !now.Before(b.Expires) {
 				_ = m.store.DropBorrow(e.ID, b.Job)
 				m.emit("lease.expired", e.ID, map[string]any{"kind": "borrow", "job": b.Job})
 				continue
@@ -1116,8 +1167,14 @@ func (m *Manager) reapExpired(ctx context.Context) {
 			continue
 		}
 		holderAlive := lease.State == store.LeaseHeld && (lease.Expires.IsZero() || now.Before(lease.Expires))
-		if !holderAlive && lease.State == store.LeaseHeld && !lease.Expires.IsZero() && now.After(lease.Expires) {
-			_ = m.store.ExpireLease(e.ID, e, now)
+		if !holderAlive && lease.State == store.LeaseHeld && !lease.Expires.IsZero() && !now.Before(lease.Expires) {
+			if live > 0 {
+				continue
+			}
+			if err := m.store.ExpireLease(e.ID, lease.Epoch, e, now); err != nil {
+				// Lease was renewed, transferred, or borrowed concurrently.
+				continue
+			}
 		}
 		if !holderAlive && live == 0 {
 			if !m.allowMutation(e.ID, "reap") {
@@ -1129,7 +1186,7 @@ func (m *Manager) reapExpired(ctx context.Context) {
 }
 
 func (m *Manager) reapWarmUnderPressure(ctx context.Context) {
-	rows, err := m.store.ListEnvs()
+	rows, err := m.store.ListLiveEnvs()
 	if err != nil {
 		return
 	}
@@ -1190,6 +1247,11 @@ func (m *Manager) Close(ctx context.Context, mode ShutdownMode) error {
 	}
 	m.closed = true
 	m.mu.Unlock()
+	// Cancel background loops, warm-pool top-ups and in-flight acquires
+	// before draining so drain does not race or wait behind them.
+	if m.cancel != nil {
+		m.cancel()
+	}
 	var err error
 	if mode == ShutdownDrain {
 		err = m.drain(ctx)
@@ -1199,7 +1261,7 @@ func (m *Manager) Close(ctx context.Context, mode ShutdownMode) error {
 }
 
 func (m *Manager) drain(ctx context.Context) error {
-	rows, err := m.store.ListEnvs()
+	rows, err := m.store.ListLiveEnvs()
 	if err != nil {
 		return err
 	}

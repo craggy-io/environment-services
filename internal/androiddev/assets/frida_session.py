@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -84,11 +85,15 @@ def run():
     device = frida.get_device_manager().add_remote_device(config["address"])
     try:
         # Frida 17's Python create_script has no implicit Java runtime.
-        # Use the bridge installed with frida-tools; retain its exact identity.
+        # Use the bridge installed with frida-tools when present (Frida 17+),
+        # and leave Frida 16's built-in Java runtime intact otherwise.
         bridge_path = Path(frida_tools.__file__).parent / "bridges" / "java.js"
-        bridge_source = bridge_path.read_text(encoding="utf-8")
-        bridge_digest = hashlib.sha256(bridge_source.encode("utf-8")).hexdigest()
-        source = "globalThis.Java = (function () {\n" + bridge_source + "\nreturn bridge;})();\n" + config["script"]
+        if bridge_path.is_file():
+            bridge_source = bridge_path.read_text(encoding="utf-8")
+            bridge_digest = hashlib.sha256(bridge_source.encode("utf-8")).hexdigest()
+            source = "globalThis.Java = (function () {\n" + bridge_source + "\nreturn bridge;})();\n" + config["script"]
+        else:
+            source = config["script"]
         if config.get("spawn"):
             pid = device.spawn(config["package"])
         elif config.get("process"):
@@ -105,7 +110,7 @@ def run():
         session = device.attach(pid)
         session.on("detached", detached)
         emit("attached")
-        script = session.create_script(source, name="cclab-observer", runtime="v8")
+        script = session.create_script(source, name="craggy-observer", runtime="v8")
         script.set_log_handler(lambda level, text: emit("log", level=level, log=text))
         script.on("message", message)
         script.load()
@@ -126,6 +131,10 @@ def run():
         return 1
     finally:
         state["closing"] = True
+        # Bound teardown so a hung frida-server cannot stall detach() forever.
+        exit_timer = threading.Timer(2.0, lambda: os._exit(1 if state["failed"] else 0))
+        exit_timer.daemon = True
+        exit_timer.start()
         if session is not None:
             try:
                 session.detach()
@@ -136,6 +145,7 @@ def run():
                 device.kill(pid)
             except Exception:
                 pass
+        exit_timer.cancel()
 
 
 if __name__ == "__main__":

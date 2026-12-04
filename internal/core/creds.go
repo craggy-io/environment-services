@@ -90,19 +90,22 @@ type HeldCredential struct {
 }
 
 // plain is each secret field as it is delivered: a file's content
-// decoded. A field that doesn't decode is left out.
-func (h HeldCredential) plain() map[string][]byte {
+// decoded. Invalid base64 returns an error rather than silently dropping
+// the field.
+func (h HeldCredential) plain() (map[string][]byte, error) {
 	out := make(map[string][]byte, len(h.Secret))
 	for field, value := range h.Secret {
 		if !slices.Contains(h.Base64, field) {
 			out[field] = []byte(value)
 			continue
 		}
-		if raw, err := base64.StdEncoding.DecodeString(value); err == nil {
-			out[field] = raw
+		raw, err := base64.StdEncoding.DecodeString(value)
+		if err != nil {
+			return nil, Invalidf("credential %s field %q: invalid base64: %v", h.Cred, field, err)
 		}
+		out[field] = raw
 	}
-	return out
+	return out, nil
 }
 
 var (
@@ -183,8 +186,11 @@ func fieldsOf(held HeldCredential) []string {
 // file's content decoded, and teaches the redactor its values for as
 // long as the holder has it. Content that isn't text is delivered but
 // not looked for in output.
-func (m *Manager) learn(held HeldCredential) map[string]redact.Secret {
-	plain := held.plain()
+func (m *Manager) learn(held HeldCredential) (map[string]redact.Secret, error) {
+	plain, err := held.plain()
+	if err != nil {
+		return nil, err
+	}
 	secret := make(map[string]redact.Secret, len(plain))
 	known := make(map[string]redact.Secret, len(plain))
 	for field, value := range plain {
@@ -196,7 +202,7 @@ func (m *Manager) learn(held HeldCredential) map[string]redact.Secret {
 	if m.cfg.Redactor != nil {
 		m.cfg.Redactor.Hold(held.Holder, held.Cred, known)
 	}
-	return secret
+	return secret, nil
 }
 
 func noCredentials(what string) error {
@@ -269,7 +275,10 @@ func (m *Manager) deliverCred(ctx context.Context, e store.Env, r *runtimeEnv, h
 	if held.Use != use {
 		return Invalidf("lease %s is for the use %s; the delivery %q needs %s", held.ID, held.Use, req.Deliver, use)
 	}
-	secret := m.learn(held)
+	secret, err := m.learn(held)
+	if err != nil {
+		return err
+	}
 	kind, target, _ := strings.Cut(req.Deliver, ":")
 	var value redact.Secret
 	if kind == "env" || kind == "file" {
@@ -303,7 +312,7 @@ func (m *Manager) deliverCred(ctx context.Context, e store.Env, r *runtimeEnv, h
 		}
 		// Generic: one-file push at mode 0400.
 		dir, name := splitPath(target)
-		_, err := m.push(ctx, e, r, xfer.SingleFileSource(name, []byte(value.Reveal())), dir, xfer.Options{})
+		_, err := m.push(ctx, e, r, xfer.SingleFileSourceMode(name, []byte(value.Reveal()), 0o100400), dir, xfer.Options{})
 		return err
 	case "account":
 		inj, ok := m.cfg.Injectors[held.Kind]
@@ -315,7 +324,7 @@ func (m *Manager) deliverCred(ctx context.Context, e store.Env, r *runtimeEnv, h
 		if err != nil {
 			return err
 		}
-		return inj(ctx, Handle{m: m, EnvID: e.ID, Generation: e.Generation, LeaseID: holder.LeaseID, Epoch: holder.Epoch},
+		return inj(ctx, Handle{m: m, EnvID: e.ID, Generation: e.Generation, LeaseID: holder.LeaseID, Epoch: holder.Epoch, allowAcquiring: true},
 			held.CredentialLease, secret)
 	}
 	return nil // "type": typed later, through LoginSecret
@@ -352,23 +361,33 @@ func (m *Manager) LoginSecret(ctx context.Context, envID, leaseID, field string,
 	if field, err = fieldOf(held, field); err != nil {
 		return redact.Secret{}, err
 	}
-	value := m.learn(held)[field]
+	secret, err := m.learn(held)
+	if err != nil {
+		return redact.Secret{}, err
+	}
+	value := secret[field]
 	if value.Reveal() == "" || slices.Contains(held.Base64, field) {
 		return redact.Secret{}, Invalidf("credential %s: %q is not something to type", held.Cred, field)
 	}
 	return value, nil
 }
 
+// forgetRedactor drops an environment's secrets from the redactor once
+// release, reset-to-pool, or terminal failure has completed.
+func (m *Manager) forgetRedactor(envID string) {
+	if m.cfg.Redactor != nil {
+		m.cfg.Redactor.Forget(credHolder(envID))
+	}
+}
+
 // endCreds ends the credential leases an environment holds: now when ctx
 // belongs to a call, and from the next SyncCredentials otherwise. The
 // holder is queued in the state database first, so a lease is not left
 // out because the manager stopped in between. It reports whether the
-// leases were ended now.
+// leases were ended now. Callers defer forgetRedactor until cleanup finishes
+// so teardown errors and flushing collectors remain scrubbed.
 func (m *Manager) endCreds(ctx context.Context, envID string) (bool, error) {
 	holder := credHolder(envID)
-	if m.cfg.Redactor != nil {
-		m.cfg.Redactor.Forget(holder)
-	}
 	if m.cfg.Credentials == nil {
 		return true, nil
 	}
@@ -379,9 +398,18 @@ func (m *Manager) endCreds(ctx context.Context, envID string) (bool, error) {
 	return err == nil, err
 }
 
-// flushCredDrops ends the leases of every queued holder. A holder leaves
-// the queue only once the port has ended its leases.
+// flushCredDrops ends the leases of every queued holder, serialised under
+// m.credSync. A holder leaves the queue only once the port has ended its leases.
 func (m *Manager) flushCredDrops(ctx context.Context) error {
+	if m.cfg.Credentials == nil {
+		return nil
+	}
+	m.credSync.Lock()
+	defer m.credSync.Unlock()
+	return m.flushCredDropsLocked(ctx)
+}
+
+func (m *Manager) flushCredDropsLocked(ctx context.Context) error {
 	if m.cfg.Credentials == nil {
 		return nil
 	}
@@ -407,7 +435,7 @@ func (m *Manager) SyncCredentials(ctx context.Context) error {
 	}
 	m.credSync.Lock()
 	defer m.credSync.Unlock()
-	err := m.flushCredDrops(ctx)
+	err := m.flushCredDropsLocked(ctx)
 	if errors.Is(err, ErrNoCall) {
 		return nil
 	}
@@ -439,23 +467,23 @@ func (m *Manager) rehydrateCreds(ctx context.Context, r *runtimeEnv) error {
 	if err != nil {
 		return fmt.Errorf("credentials of %s: %w", e.ID, err)
 	}
-	for _, h := range held {
-		m.learn(h)
-	}
 	var errs error
+	for _, h := range held {
+		if _, lerr := m.learn(h); lerr != nil {
+			errs = errors.Join(errs, lerr)
+		}
+	}
 	used := make([]bool, len(held))
 	for _, req := range e.Spec.Creds {
 		if use, _ := deliveryUse(req); use != envspec.UseInject {
 			continue
 		}
-		for i, h := range held {
-			if used[i] || h.Use != envspec.UseInject || (req.Cred != "" && req.Cred != h.Cred) || (req.Kind != "" && req.Kind != h.Kind) {
-				continue
-			}
-			used[i] = true
-			errs = errors.Join(errs, m.deliverCred(ctx, e, r, h, req))
-			break
+		idx := matchHeldCred(held, used, req)
+		if idx < 0 {
+			continue
 		}
+		used[idx] = true
+		errs = errors.Join(errs, m.deliverCred(ctx, e, r, held[idx], req))
 	}
 	if errs != nil {
 		return fmt.Errorf("credentials of %s: %w", e.ID, errs)
@@ -464,6 +492,45 @@ func (m *Manager) rehydrateCreds(ctx context.Context, r *runtimeEnv) error {
 	r.credsWaiting = false
 	r.mu.Unlock()
 	return nil
+}
+
+// matchHeldCred finds the held lease for a rehydration request. Multiple
+// requests naming the same credential (e.g. different fields or env+file
+// deliveries) share that single lease; unnamed selector requests prefer
+// distinct unused leases first, then fall back to a matching lease that
+// carries the requested field.
+func matchHeldCred(held []HeldCredential, used []bool, req envspec.CredRequest) int {
+	matches := func(h HeldCredential) bool {
+		if h.Use != envspec.UseInject {
+			return false
+		}
+		if req.Cred != "" && req.Cred != h.Cred {
+			return false
+		}
+		if req.Kind != "" && req.Kind != h.Kind {
+			return false
+		}
+		if req.Field != "" {
+			if _, ok := h.Secret[req.Field]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+	// Prefer an unused match first (spreads selector requests across leases).
+	for i, h := range held {
+		if !used[i] && matches(h) {
+			return i
+		}
+	}
+	// Allow reusing the same lease for multiple requests referencing it
+	// (e.g. multiple fields or deliveries of one credential).
+	for i, h := range held {
+		if matches(h) {
+			return i
+		}
+	}
+	return -1
 }
 
 func splitPath(p string) (dir, name string) {

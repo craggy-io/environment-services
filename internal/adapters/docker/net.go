@@ -37,40 +37,45 @@ var sidecarDockerfile []byte
 
 const sidecarImage = "craggy/collect:1"
 
-var sidecarOnce sync.Once
-var sidecarErr error
-
-// ensureSidecar builds the collector sidecar image once per process.
+// ensureSidecar builds the collector sidecar image once per Adapter (caching only success).
 func (a *Adapter) ensureSidecar(ctx context.Context) error {
-	sidecarOnce.Do(func() {
-		if _, err := a.cli.ImageInspect(ctx, sidecarImage); err == nil {
-			return
-		}
-		var buf bytes.Buffer
-		src := envspec.MemSource(map[string][]byte{"Dockerfile": sidecarDockerfile})
-		if _, err := xfer.WriteTar(ctx, src, &buf, xfer.Options{}); err != nil {
-			sidecarErr = err
-			return
-		}
-		res, err := a.cli.ImageBuild(ctx, &buf, client.ImageBuildOptions{Tags: []string{sidecarImage}, Remove: true})
-		if err != nil {
-			sidecarErr = engineErr(err)
-			return
-		}
-		defer res.Body.Close()
-		body, _ := io.ReadAll(res.Body)
-		if strings.Contains(string(body), "\"error\"") {
-			sidecarErr = fmt.Errorf("build collector sidecar: %s", lastKB(body))
-		}
-	})
-	return sidecarErr
-}
-
-func lastKB(b []byte) string {
-	if len(b) > 1024 {
-		b = b[len(b)-1024:]
+	a.sidecarMu.Lock()
+	defer a.sidecarMu.Unlock()
+	if a.sidecarBuilt {
+		return nil
 	}
-	return string(b)
+	if _, err := a.cli.ImageInspect(ctx, sidecarImage); err == nil {
+		a.sidecarBuilt = true
+		return nil
+	}
+	var buf bytes.Buffer
+	src := envspec.MemSource(map[string][]byte{"Dockerfile": sidecarDockerfile})
+	if _, err := xfer.WriteTar(ctx, src, &buf, xfer.Options{}); err != nil {
+		return err
+	}
+	res, err := a.cli.ImageBuild(ctx, &buf, client.ImageBuildOptions{Tags: []string{sidecarImage}, Remove: true})
+	if err != nil {
+		return engineErr(err)
+	}
+	defer res.Body.Close()
+	dec := json.NewDecoder(res.Body)
+	for {
+		var msg buildMessage
+		if err := dec.Decode(&msg); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("build collector sidecar: %w", err)
+		}
+		if msg.Error != nil {
+			return fmt.Errorf("build collector sidecar: %s", msg.Error.Message)
+		}
+		if msg.ErrorStr != "" {
+			return fmt.Errorf("build collector sidecar: %s", msg.ErrorStr)
+		}
+	}
+	a.sidecarBuilt = true
+	return nil
 }
 
 // sidecarExec starts a sidecar sharing this container's net or PID
@@ -95,17 +100,20 @@ func (i *Instance) sidecarExec(ctx context.Context, ns string, capAdd []string, 
 	if err != nil {
 		return nil, nil, engineErr(err)
 	}
-	cleanup := func() {
-		_, _ = i.ad.cli.ContainerRemove(context.Background(), created.ID, client.ContainerRemoveOptions{Force: true})
+	var removeOnce sync.Once
+	remove := func() {
+		removeOnce.Do(func() {
+			_, _ = i.ad.cli.ContainerRemove(context.Background(), created.ID, client.ContainerRemoveOptions{Force: true})
+		})
 	}
 	att, err := i.ad.cli.ContainerAttach(ctx, created.ID, client.ContainerAttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
-		cleanup()
+		remove()
 		return nil, nil, engineErr(err)
 	}
 	if _, err := i.ad.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
 		att.Close()
-		cleanup()
+		remove()
 		return nil, nil, engineErr(err)
 	}
 	pr, pw := io.Pipe()
@@ -116,10 +124,11 @@ func (i *Instance) sidecarExec(ctx context.Context, ns string, capAdd []string, 
 		_ = pw.CloseWithError(err)
 		att.Close()
 	}()
-	go func() {
-		<-ctx.Done()
-		cleanup()
-	}()
+	stopCancel := context.AfterFunc(ctx, remove)
+	cleanup := func() {
+		stopCancel()
+		remove()
+	}
 	return pr, cleanup, nil
 }
 
@@ -296,7 +305,8 @@ func (n *netPCAPCollector) Run(ctx context.Context, params json.RawMessage, out 
 }
 
 // summarizeStream parses a pcap stream into net.packets@1 summaries.
-func summarizeStream(ctx context.Context, r io.Reader, out signalcore.Emitter) {
+func summarizeStream(ctx context.Context, r io.ReadCloser, out signalcore.Emitter) {
+	defer r.Close()
 	reader, err := pcapgo.NewReader(r)
 	if err != nil {
 		return
@@ -337,12 +347,19 @@ func (n *netDerivedCollector) Run(ctx context.Context, params json.RawMessage, o
 			sport, dport    uint16
 		}
 		flows := map[key]*envspec.FlowData{}
+		emitFlows := func() {
+			for _, f := range flows {
+				out.Emit(envspec.SignalEvent{Stream: envspec.StreamNetFlows, Data: *f})
+			}
+			flows = map[key]*envspec.FlowData{}
+		}
 		flush := time.NewTicker(win)
 		defer flush.Stop()
 		for {
 			select {
 			case cp, ok := <-packets:
 				if !ok {
+					emitFlows()
 					return
 				}
 				s := cp.summary
@@ -357,10 +374,7 @@ func (n *netDerivedCollector) Run(ctx context.Context, params json.RawMessage, o
 				deriveDNS(cp, out)
 				deriveTLS(cp, out)
 			case <-flush.C:
-				for _, f := range flows {
-					out.Emit(envspec.SignalEvent{Stream: envspec.StreamNetFlows, Data: *f})
-				}
-				flows = map[key]*envspec.FlowData{}
+				emitFlows()
 			}
 		}
 	})
@@ -526,7 +540,13 @@ func (n *netHTTPCollector) Run(ctx context.Context, params json.RawMessage, out 
 	})
 }
 
-var httpMethods = []string{"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "PATCH ", "OPTIONS ", "CONNECT "}
+var (
+	httpMethodBytes = [][]byte{
+		[]byte("GET "), []byte("POST "), []byte("PUT "), []byte("DELETE "),
+		[]byte("HEAD "), []byte("PATCH "), []byte("OPTIONS "), []byte("CONNECT "),
+	}
+	httpRespPrefix = []byte("HTTP/")
+)
 
 // parseHTTP recognises requests/responses at a payload start. Full
 // TCP reassembly is out of scope for a summary stream; first
@@ -539,6 +559,20 @@ func parseHTTP(cp capturedPacket) (envspec.HTTPData, bool) {
 	payload := app.Payload()
 	if len(payload) < 8 {
 		return envspec.HTTPData{}, false
+	}
+	// Fast prefix check on raw bytes before allocating strings or header maps.
+	method := ""
+	isResp := bytes.HasPrefix(payload, httpRespPrefix)
+	if !isResp {
+		for _, m := range httpMethodBytes {
+			if bytes.HasPrefix(payload, m) {
+				method = string(m[:len(m)-1])
+				break
+			}
+		}
+		if method == "" {
+			return envspec.HTTPData{}, false
+		}
 	}
 	head := payload
 	if idx := bytes.Index(payload, []byte("\r\n\r\n")); idx >= 0 {
@@ -560,24 +594,19 @@ func parseHTTP(cp capturedPacket) (envspec.HTTPData, bool) {
 			host = strings.TrimSpace(v)
 		}
 	}
-	for _, m := range httpMethods {
-		if strings.HasPrefix(first, m) {
-			parts := strings.Fields(first)
-			path := ""
-			if len(parts) >= 2 {
-				path = parts[1]
-			}
-			return envspec.HTTPData{Method: strings.TrimSpace(m), Host: host, Path: path,
-				Server: cp.summary.Dst, Headers: headers, Dir: "request"}, true
-		}
-	}
-	if strings.HasPrefix(first, "HTTP/") {
+	if !isResp {
 		parts := strings.Fields(first)
-		code := 0
+		p := ""
 		if len(parts) >= 2 {
-			code, _ = strconv.Atoi(parts[1])
+			p = parts[1]
 		}
-		return envspec.HTTPData{Status: code, Server: cp.summary.Src, Headers: headers, Dir: "response"}, true
+		return envspec.HTTPData{Method: method, Host: host, Path: p,
+			Server: cp.summary.Dst, Headers: headers, Dir: "request"}, true
 	}
-	return envspec.HTTPData{}, false
+	parts := strings.Fields(first)
+	code := 0
+	if len(parts) >= 2 {
+		code, _ = strconv.Atoi(parts[1])
+	}
+	return envspec.HTTPData{Status: code, Server: cp.summary.Src, Headers: headers, Dir: "response"}, true
 }

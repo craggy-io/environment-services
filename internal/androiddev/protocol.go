@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
+	"github.com/craggy-io/environment-services/internal/adb"
 )
 
 type packageProtocolBackend interface {
@@ -48,6 +49,8 @@ func applyPackageSequence(ctx context.Context, backend packageProtocolBackend, s
 	if len(steps) == 0 {
 		return receipt, fmt.Errorf("android: package sequence is empty")
 	}
+	// Pre-validate every step before mutating the device so malformed
+	// later steps never leave partial installs/uninstalls behind.
 	for i, step := range steps {
 		if err := validatePackageName(step.Package); err != nil {
 			return receipt, fmt.Errorf("android: package step %d: %w", i, err)
@@ -64,7 +67,8 @@ func applyPackageSequence(ctx context.Context, backend packageProtocolBackend, s
 		default:
 			return receipt, fmt.Errorf("android: package step %d: operation must be install or uninstall", i)
 		}
-
+	}
+	for i, step := range steps {
 		before, err := backend.Snapshot(ctx, step.Package)
 		if err != nil {
 			return receipt, fmt.Errorf("android: package step %d before: %w", i, err)
@@ -126,7 +130,11 @@ func (d *Device) PackageSnapshot(ctx context.Context, pkg string) (envspec.Packa
 		return result, nil
 	}
 	for _, line := range strings.Split(out, "\n") {
-		path := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "package:"))
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "package:") {
+			continue
+		}
+		path := strings.TrimSpace(strings.TrimPrefix(trimmed, "package:"))
 		if strings.HasSuffix(path, "/base.apk") || result.CodePath == "" {
 			result.CodePath = path
 		}
@@ -212,9 +220,9 @@ func (b deviceBackupBackend) RootPaths(ctx context.Context, pkg string) ([]strin
 	// roots on every Android build. Guard each root independently so a normal
 	// missing directory does not turn an otherwise informative empty result
 	// into an opaque `find ... exit 1` protocol failure.
-	cmd := "for root in " + strings.Join(roots, " ") + "; do " +
+	cmd := "rc=0; for root in " + strings.Join(roots, " ") + "; do " +
 		"if [ -d \"$root\" ]; then find \"$root\" -type f \\( " +
-		"-path '*/1/_delta/" + pkg + "/*' -o -path '*/1/_full/" + pkg + "' \\) -print; fi; done"
+		"-path '*/1/_delta/" + pkg + "/*' -o -path '*/1/_full/" + pkg + "' \\) -print || rc=$?; fi; done; exit $rc"
 	out, code, err := b.d.RootShell(ctx, cmd)
 	if err != nil {
 		return nil, err
@@ -278,7 +286,7 @@ func backupToLocalTransport(ctx context.Context, backend backupProtocolBackend, 
 	}
 	receipt.Transport, receipt.PreviousTransport = local, previous
 	receipt.Recipient = "android-local-transport:" + local
-	selected, code, err := backend.Shell(ctx, "bmgr transport "+local)
+	selected, code, err := backend.Shell(ctx, adb.Quote([]string{"bmgr", "transport", local}))
 	if err != nil || code != 0 {
 		return receipt, fmt.Errorf("android: select backup transport (exit %d): %s: %w", code, strings.TrimSpace(selected), err)
 	}
@@ -286,13 +294,13 @@ func backupToLocalTransport(ctx context.Context, backend backupProtocolBackend, 
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
-			out, restoreCode, restoreErr := backend.Shell(cleanup, "bmgr transport "+previous)
+			out, restoreCode, restoreErr := backend.Shell(cleanup, adb.Quote([]string{"bmgr", "transport", previous}))
 			if restoreErr != nil || restoreCode != 0 {
 				result = errors.Join(result, fmt.Errorf("android: restore backup transport (exit %d): %s: %w", restoreCode, strings.TrimSpace(out), restoreErr))
 			}
 		}()
 	}
-	wipe, code, err := backend.Shell(ctx, "bmgr wipe "+local+" "+pkg)
+	wipe, code, err := backend.Shell(ctx, adb.Quote([]string{"bmgr", "wipe", local, pkg}))
 	if err != nil || code != 0 {
 		return receipt, fmt.Errorf("android: wipe prior backup (exit %d): %s: %w", code, strings.TrimSpace(wipe), err)
 	}
@@ -356,8 +364,21 @@ func parseBackupTransports(out string) (active, local string) {
 }
 
 func backupSucceeded(out string) bool {
-	lower := strings.ToLower(out)
-	return !strings.Contains(lower, "fail") && (strings.Contains(lower, "success") || strings.Contains(lower, "result: 0"))
+	hasSuccess := false
+	for _, line := range strings.Split(out, "\n") {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		if lower == "" {
+			continue
+		}
+		if strings.Contains(lower, "backup failed") || strings.Contains(lower, "failed with") ||
+			strings.HasPrefix(lower, "fail") || strings.Contains(lower, "error:") {
+			return false
+		}
+		if strings.Contains(lower, "success") || strings.Contains(lower, "result: 0") {
+			hasSuccess = true
+		}
+	}
+	return hasSuccess
 }
 
 // backupRejectedAtPreflight recognises the backup-manager monitor output
@@ -378,10 +399,13 @@ func (d *Device) readRootFile(ctx context.Context, path string) ([]byte, error) 
 	if !strings.HasPrefix(path, "/data/") || strings.ContainsAny(path, "\r\n\x00") {
 		return nil, fmt.Errorf("android: invalid root file path %q", path)
 	}
-	rc, closeFn, err := d.tr.ExecOut(ctx, d.cfg.Serial, d.RootCmd("cat -- "+adbQuote(path)), nil)
+	const maxBackupObjectBytes = 64 << 20
+	b, trunc, err := guestOutput(ctx, d, guestCmd{Argv: []string{"cat", "--", path}, User: "root"}, maxBackupObjectBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer closeFn()
-	return io.ReadAll(rc)
+	if trunc {
+		return nil, fmt.Errorf("android: root file %s exceeds %d bytes", path, maxBackupObjectBytes)
+	}
+	return b, nil
 }

@@ -69,7 +69,11 @@ func (w *Window) Mean() float64 {
 	if len(vs) == 0 {
 		return 0
 	}
-	return w.Sum() / float64(len(vs))
+	s := 0.0
+	for _, v := range vs {
+		s += v
+	}
+	return s / float64(len(vs))
 }
 func (w *Window) Max() float64 {
 	m := math.Inf(-1)
@@ -83,7 +87,12 @@ func (w *Window) Max() float64 {
 	}
 	return m
 }
-func (w *Window) Rate() float64 { return w.Sum() / w.dur.Seconds() }
+func (w *Window) Rate() float64 {
+	if w.dur <= 0 {
+		return 0
+	}
+	return w.Sum() / w.dur.Seconds()
+}
 
 // EWMA is an exponentially weighted moving average by half-life.
 type EWMA struct {
@@ -121,19 +130,16 @@ func (e *EWMA) ObserveAt(t time.Time, v float64) {
 // Value returns the current average.
 func (e *EWMA) Value() float64 { e.mu.Lock(); defer e.mu.Unlock(); return e.value }
 
-// Counter is a monotonic counter with a windowed rate.
+// Counter is a monotonic counter.
 type Counter struct {
 	mu    sync.Mutex
 	total float64
-	hits  []time.Time
-	nowFn func() time.Time
 }
 
 // Inc bumps the counter.
 func (c *Counter) Inc(v float64) {
 	c.mu.Lock()
 	c.total += v
-	c.hits = append(c.hits, c.nowFn())
 	c.mu.Unlock()
 }
 
@@ -174,16 +180,20 @@ type Distinct struct {
 	Cap   int // default 10000
 }
 
-// Add records a key and returns whether it was new in the window.
-func (d *Distinct) Add(key string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	now := d.nowFn()
+func (d *Distinct) pruneLocked(now time.Time) {
 	for k, t := range d.seen {
 		if now.Sub(t) > d.dur {
 			delete(d.seen, k)
 		}
 	}
+}
+
+// Add records a key and returns whether it was new in the window.
+func (d *Distinct) Add(key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := d.nowFn()
+	d.pruneLocked(now)
 	_, existed := d.seen[key]
 	cap := d.Cap
 	if cap <= 0 {
@@ -196,14 +206,21 @@ func (d *Distinct) Add(key string) bool {
 }
 
 // Count of distinct keys in the window.
-func (d *Distinct) Count() int { d.mu.Lock(); defer d.mu.Unlock(); return len(d.seen) }
+func (d *Distinct) Count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneLocked(d.nowFn())
+	return len(d.seen)
+}
 
 // Dedupe suppresses repeats within a duration.
 type Dedupe struct {
-	mu    sync.Mutex
-	dur   time.Duration
-	last  map[string]time.Time
-	nowFn func() time.Time
+	mu        sync.Mutex
+	dur       time.Duration
+	last      map[string]time.Time
+	lastPrune time.Time
+	nowFn     func() time.Time
+	Cap       int // default 10000
 }
 
 // Allow reports whether key passes (and records it when it does).
@@ -211,8 +228,34 @@ func (d *Dedupe) Allow(key string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.nowFn()
+	cap := d.Cap
+	if cap <= 0 {
+		cap = 10000
+	}
+	if len(d.last) >= cap || (!d.lastPrune.IsZero() && now.Sub(d.lastPrune) >= d.dur && len(d.last) > 64) {
+		for k, t := range d.last {
+			if now.Sub(t) >= d.dur {
+				delete(d.last, k)
+			}
+		}
+		d.lastPrune = now
+	} else if d.lastPrune.IsZero() {
+		d.lastPrune = now
+	}
 	if t, ok := d.last[key]; ok && now.Sub(t) < d.dur {
 		return false
+	}
+	if len(d.last) >= cap {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, t := range d.last {
+			if oldestKey == "" || t.Before(oldestAt) {
+				oldestKey, oldestAt = k, t
+			}
+		}
+		if oldestKey != "" {
+			delete(d.last, oldestKey)
+		}
 	}
 	d.last[key] = now
 	return true
@@ -240,7 +283,8 @@ func (s *slWindow) Attr(name string) (starlark.Value, error) {
 			val := args[0]
 			if len(args) == 2 {
 				if tt, err := asFloat(args[0]); err == nil {
-					t = time.Unix(int64(tt), 0)
+					sec, frac := math.Modf(tt)
+					t = time.Unix(int64(sec), int64(math.Round(frac*1e9)))
 				}
 				val = args[1]
 			}

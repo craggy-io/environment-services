@@ -146,7 +146,7 @@ func (a *activityEngine) start(e store.Env, r *runtimeEnv, act store.Activity) {
 	a.runners[key] = runner
 	a.mu.Unlock()
 	act.State = store.ActivityStarting
-	_ = m.store.UpdateActivity(act)
+	_ = m.store.UpdateActivityState(act)
 	go func() {
 		defer close(runner.done)
 		defer func() {
@@ -187,7 +187,7 @@ func (a *activityEngine) finish(act store.Activity, err error, terminal bool) {
 	if err == nil {
 		act.State = store.ActivityStopped
 		act.LastError = ""
-		_ = m.store.UpdateActivity(act)
+		_ = m.store.UpdateActivityState(act)
 		return
 	}
 	act.Attempts++
@@ -198,7 +198,7 @@ func (a *activityEngine) finish(act store.Activity, err error, terminal bool) {
 		act.State = store.ActivityBackoff
 		act.NextAttempt = now.Add(m.backoffFor(act.Attempts))
 	}
-	_ = m.store.UpdateActivity(act)
+	_ = m.store.UpdateActivityState(act)
 	a.wakeUp()
 }
 
@@ -209,7 +209,7 @@ func (a *activityEngine) markRunning(act store.Activity) {
 	act.State = store.ActivityRunning
 	act.LastOK = a.m.now()
 	act.LastError = ""
-	_ = a.m.store.UpdateActivity(act)
+	_ = a.m.store.UpdateActivityState(act)
 }
 
 func (a *activityEngine) runCollector(ctx context.Context, e store.Env, r *runtimeEnv, act store.Activity) {
@@ -245,7 +245,10 @@ func (a *activityEngine) runCollector(ctx context.Context, e store.Env, r *runti
 	_ = m.store.SetCondition(e.ID, e.Generation, envspec.Condition{
 		Name: condName, Status: envspec.ConditionTrue, Reason: "running", ObservedAt: m.now()})
 	_, err = m.cfg.Signals.Run(ctx, col, e.ID, params)
-	if err != nil && ctx.Err() == nil {
+	if ctx.Err() == nil {
+		if err == nil {
+			err = fmt.Errorf("collector %s exited unexpectedly", col.Name())
+		}
 		failCond(err)
 		m.emit("collector.failed", e.ID, m.failureData(FailureReason(err), err,
 			map[string]any{"collector": col.Name(), "stream": cp.Stream}))
@@ -301,6 +304,7 @@ func (a *activityEngine) runPresence(ctx context.Context, e store.Env, r *runtim
 				_, _ = m.store.MarkFailed(fresh, "", "environment lost: resource absent", now)
 				_, _ = m.endCreds(m.ctx, e.ID)
 				m.dropRuntime(e.ID, ErrEnvironmentLost)
+				m.forgetRedactor(e.ID)
 			}
 			a.finish(act, nil, false)
 			return
@@ -342,8 +346,8 @@ func (a *activityEngine) runProbe(ctx context.Context, e store.Env, r *runtimeEn
 	a.markRunning(act)
 	check := func() {
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
 		cond, err := probe.Check(cctx)
+		cancel()
 		now := m.now()
 		if cond.Name == "" {
 			cond.Name = name
@@ -360,6 +364,7 @@ func (a *activityEngine) runProbe(ctx context.Context, e store.Env, r *runtimeEn
 		if cond.Status != envspec.ConditionFalse || probe.Repair == nil {
 			if runner.held {
 				runner.held = false
+				a.markRunning(act)
 			}
 			return
 		}
@@ -371,7 +376,7 @@ func (a *activityEngine) runProbe(ctx context.Context, e store.Env, r *runtimeEn
 				if fresh, ferr := m.store.GetActivity(act.Env, act.Generation, act.Name); ferr == nil {
 					fresh.State = store.ActivityHeld
 					fresh.LastError = reason
-					_ = m.store.UpdateActivity(fresh)
+					_ = m.store.UpdateActivityState(fresh)
 				}
 				m.emit("activity.held", e.ID, map[string]any{"activity": act.Name, "reason": reason, "kind": "repair"})
 			}
@@ -382,9 +387,14 @@ func (a *activityEngine) runProbe(ctx context.Context, e store.Env, r *runtimeEn
 			a.markRunning(act)
 		}
 		if probe.BeforeRepair != nil {
-			_ = probe.BeforeRepair(cctx) // evidence first; failure does not block repair
+			bctx, bcancel := context.WithTimeout(ctx, 30*time.Second)
+			_ = probe.BeforeRepair(bctx) // evidence first; failure does not block repair
+			bcancel()
 		}
-		if rerr := probe.Repair(cctx); rerr != nil {
+		rctx, rcancel := context.WithTimeout(ctx, 60*time.Second)
+		rerr := probe.Repair(rctx)
+		rcancel()
+		if rerr != nil {
 			m.emit("component.repair_failed", e.ID, m.failureData(FailureReason(rerr), rerr,
 				map[string]any{"component": name}))
 		}

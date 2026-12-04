@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 )
 
 // Archive transfer streams tar through the device's own tar over the
@@ -13,7 +14,7 @@ import (
 const (
 	putArchiveScript = `mkdir -p "$1" && tar -x -f - -C "$1"`
 	getArchiveScript = `if [ -d "$1" ]; then cd "$1" && tar -c -f - .; ` +
-		`else cd "$(dirname "$1")" && tar -c -f - "$(basename "$1")"; fi`
+		`else cd "$(dirname "$1")" && tar -c -f - -- "$(basename "$1")"; fi`
 )
 
 // archiveTrailerMax bounds how much unread tar output Close drains (the
@@ -58,9 +59,11 @@ func (d *Device) GetArchive(ctx context.Context, src string) (io.ReadCloser, err
 
 // guestArchive is the stdout of a guest `tar -c`.
 type guestArchive struct {
-	proc   *guestProc
-	stderr func() string
-	src    string
+	proc      *guestProc
+	stderr    func() string
+	src       string
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (a *guestArchive) Read(p []byte) (int, error) { return a.proc.Stdout.Read(p) }
@@ -68,12 +71,14 @@ func (a *guestArchive) Read(p []byte) (int, error) { return a.proc.Stdout.Read(p
 // Close drains the end-of-archive trailer the tar reader leaves unread
 // (stopping the guest tar if far more remains) and reports its exit.
 func (a *guestArchive) Close() error {
-	if n, _ := io.CopyN(io.Discard, a.proc.Stdout, archiveTrailerMax); n == archiveTrailerMax {
-		_ = a.proc.Kill()
-	}
-	code, werr := a.proc.Wait()
-	if err := exitStatusError(code, werr, a.stderr()); err != nil {
-		return fmt.Errorf("android: archive %s: %w", a.src, err)
-	}
-	return nil
+	a.closeOnce.Do(func() {
+		if n, _ := io.CopyN(io.Discard, a.proc.Stdout, archiveTrailerMax); n == archiveTrailerMax {
+			_ = a.proc.Kill()
+		}
+		code, werr := a.proc.Wait()
+		if err := exitStatusError(code, werr, a.stderr()); err != nil {
+			a.closeErr = fmt.Errorf("android: archive %s: %w", a.src, err)
+		}
+	})
+	return a.closeErr
 }

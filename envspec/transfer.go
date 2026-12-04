@@ -32,14 +32,15 @@ func digestOf(b []byte) string {
 // targets as content). Add is safe for concurrent use; Has/AddDigest let a
 // transfer skip bytes the sink already holds by digest.
 type MemSink struct {
-	mu    sync.Mutex
-	Files map[string][]byte
-	Modes map[string]int64
+	mu       sync.Mutex
+	Files    map[string][]byte
+	Modes    map[string]int64
+	byDigest map[string][]byte
 }
 
 // NewMemSink builds an empty MemSink.
 func NewMemSink() *MemSink {
-	return &MemSink{Files: map[string][]byte{}, Modes: map[string]int64{}}
+	return &MemSink{Files: map[string][]byte{}, Modes: map[string]int64{}, byDigest: map[string][]byte{}}
 }
 
 func (m *MemSink) Add(path string, mode int64, r io.Reader) error {
@@ -47,26 +48,53 @@ func (m *MemSink) Add(path string, mode int64, r io.Reader) error {
 	if err != nil {
 		return err
 	}
+	d := digestOf(b)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.Files == nil {
+		m.Files = map[string][]byte{}
+	}
+	if m.Modes == nil {
+		m.Modes = map[string]int64{}
+	}
+	if m.byDigest == nil {
+		m.byDigest = map[string][]byte{}
+	}
 	m.Files[path] = b
 	m.Modes[path] = mode
+	m.byDigest[d] = b
 	return nil
 }
 
 // Concurrent reports that Add is safe for concurrent use.
 func (m *MemSink) Concurrent() bool { return true }
 
+func (m *MemSink) lookupDigestLocked(digest string) ([]byte, bool) {
+	if b, ok := m.byDigest[digest]; ok {
+		return b, true
+	}
+	// Fallback for callers that populated m.Files directly without Add.
+	if len(m.byDigest) < len(m.Files) {
+		if m.byDigest == nil {
+			m.byDigest = make(map[string][]byte, len(m.Files))
+		}
+		for _, b := range m.Files {
+			d := digestOf(b)
+			m.byDigest[d] = b
+		}
+		if b, ok := m.byDigest[digest]; ok {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
 // Has reports whether the sink already holds content with this digest.
 func (m *MemSink) Has(digest string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, b := range m.Files {
-		if digestOf(b) == digest {
-			return true
-		}
-	}
-	return false
+	_, ok := m.lookupDigestLocked(digest)
+	return ok
 }
 
 // AddDigest records path as held content identified by digest, without
@@ -74,12 +102,10 @@ func (m *MemSink) Has(digest string) bool {
 func (m *MemSink) AddDigest(path string, mode int64, digest string, size int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for p, b := range m.Files {
-		if digestOf(b) == digest {
-			m.Files[path] = m.Files[p]
-			m.Modes[path] = mode
-			return nil
-		}
+	if b, ok := m.lookupDigestLocked(digest); ok {
+		m.Files[path] = b
+		m.Modes[path] = mode
+		return nil
 	}
 	return fmt.Errorf("envspec: digest %s not held", digest)
 }

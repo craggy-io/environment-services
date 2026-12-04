@@ -120,6 +120,7 @@ type fsWatch struct {
 }
 
 type fsEmitted struct {
+	key  string
 	sha  string
 	when time.Time
 }
@@ -127,19 +128,24 @@ type fsEmitted struct {
 func (w *fsWatch) cycle(ctx context.Context) {
 	w.boot, _ = readBootID(ctx, w.e)
 	live := map[string]bool{}
+	hadErr := false
 	for _, root := range w.roots {
-		w.publish(ctx, root, live)
+		if !w.publish(ctx, root, live) {
+			hadErr = true
+		}
 	}
-	for k := range w.hashes {
-		if !live[k] {
-			delete(w.hashes, k)
+	if !hadErr {
+		for k := range w.hashes {
+			if !live[k] {
+				delete(w.hashes, k)
+			}
 		}
 	}
 }
 
 // publish lists one root and emits a snapshot, or unchanged when the
-// listing repeats the last one.
-func (w *fsWatch) publish(ctx context.Context, root string, live map[string]bool) {
+// listing repeats the last one. Returns true on a clean read.
+func (w *fsWatch) publish(ctx context.Context, root string, live map[string]bool) bool {
 	b, truncated, err := w.listing(ctx, root, live)
 	ev := envspec.FSStateEvent{Root: root, BootID: w.boot, Format: envspec.StorageFormat,
 		Command: "find -xdev; stat; sha256sum (as root) over " + root}
@@ -154,15 +160,16 @@ func (w *fsWatch) publish(ctx context.Context, root string, live map[string]bool
 	}
 	key := w.changeKey(ev)
 	prev, seen := w.last[root]
-	if seen && prev.sha == key {
+	if seen && prev.key == key {
 		w.out.Emit(envspec.SignalEvent{Stream: fsStateStream, Data: envspec.FSStateEvent{Kind: "unchanged", Root: root, BootID: w.boot,
 			Format: ev.Format, Command: ev.Command, SHA256: prev.sha, ReadError: ev.ReadError,
 			Since: prev.when.UTC().Format(time.RFC3339Nano)}})
-		return
+		return err == nil
 	}
 	ev.Kind, ev.Baseline = "snapshot", !seen
-	w.last[root] = fsEmitted{sha: key, when: time.Now()}
+	w.last[root] = fsEmitted{key: key, sha: ev.SHA256, when: time.Now()}
 	w.out.Emit(envspec.SignalEvent{Stream: fsStateStream, Data: ev})
+	return err == nil
 }
 
 // changeKey identifies a read for change detection: the content digest

@@ -1,6 +1,7 @@
 package signalcore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -165,13 +166,27 @@ func (h *Hub) Streams() []StreamDef {
 	return out
 }
 
-func paramsDigest(p json.RawMessage) string {
-	if len(p) == 0 {
+// ParamsDigest returns a canonical SHA-256 hex digest of JSON params,
+// normalizing whitespace and object key ordering. Empty/whitespace-only
+// input returns "".
+func ParamsDigest(p json.RawMessage) string {
+	trimmed := bytes.TrimSpace(p)
+	if len(trimmed) == 0 {
 		return ""
 	}
-	sum := sha256.Sum256(p)
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err == nil {
+		if canon, err := json.Marshal(v); err == nil {
+			trimmed = canon
+		}
+	}
+	sum := sha256.Sum256(trimmed)
 	return hex.EncodeToString(sum[:])
 }
+
+func paramsDigest(p json.RawMessage) string { return ParamsDigest(p) }
 
 // Run executes one collector run for (collector, source, params) and
 // blocks until it returns. It stamps the emitter's sequence, opens and
@@ -323,7 +338,7 @@ func (h *Hub) Subscribe(ctx context.Context, sel envspec.Selector, opts ...SubOp
 	if err != nil {
 		return nil, err
 	}
-	s := &Subscription{hub: h, sel: sel, cs: cs, bufSize: 256, lastSeq: map[string]uint64{}}
+	s := &Subscription{hub: h, sel: sel, cs: cs, bufSize: 256, done: make(chan struct{}), lastSeq: map[string]uint64{}}
 	for _, o := range opts {
 		o(s)
 	}
@@ -340,10 +355,15 @@ func (h *Hub) Subscribe(ctx context.Context, sel envspec.Selector, opts ...SubOp
 	h.subs[s] = struct{}{}
 	h.mu.Unlock()
 
-	go func() {
-		<-ctx.Done()
-		s.Close()
-	}()
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				s.Close()
+			case <-s.done:
+			}
+		}()
+	}
 	return s, nil
 }
 
@@ -363,6 +383,9 @@ func (h *Hub) Close() {
 	}
 }
 
+// maxSubGaps bounds the gap history retained on a single Subscription.
+const maxSubGaps = 256
+
 // Subscription is one filtered event stream.
 type Subscription struct {
 	hub     *Hub
@@ -370,6 +393,7 @@ type Subscription struct {
 	cs      compiledSelector
 	ch      chan envspec.SignalEvent
 	bufSize int
+	done    chan struct{}
 	once    sync.Once
 
 	mu      sync.Mutex
@@ -385,7 +409,11 @@ func (s *Subscription) Events() <-chan envspec.SignalEvent { return s.ch }
 func (s *Subscription) Quality() envspec.Quality {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.quality
+	q := s.quality
+	if len(s.quality.Gaps) > 0 {
+		q.Gaps = slices.Clone(s.quality.Gaps)
+	}
+	return q
 }
 
 // Selector returns the subscription's selector.
@@ -396,50 +424,51 @@ func (s *Subscription) deliver(ev envspec.SignalEvent) {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return
 	}
-	if last, ok := s.lastSeq[ev.Collector]; ok && ev.Seq > last+1 {
-		s.quality.SeqGaps += ev.Seq - last - 1
-		s.quality.Gaps = append(s.quality.Gaps, envspec.Gap{Collector: ev.Collector, FromSeq: last + 1, ToSeq: ev.Seq - 1, To: ev.Time, Reason: "seq-gap"})
+	if ev.Collector != "" {
+		if last, ok := s.lastSeq[ev.Collector]; ok && ev.Seq > last+1 {
+			s.quality.SeqGaps += ev.Seq - last - 1
+			if len(s.quality.Gaps) < maxSubGaps {
+				s.quality.Gaps = append(s.quality.Gaps, envspec.Gap{Collector: ev.Collector, FromSeq: last + 1, ToSeq: ev.Seq - 1, To: ev.Time, Reason: "seq-gap"})
+			}
+		}
+		if ev.Seq > s.lastSeq[ev.Collector] {
+			s.lastSeq[ev.Collector] = ev.Seq
+		}
 	}
-	if ev.Seq > s.lastSeq[ev.Collector] {
-		s.lastSeq[ev.Collector] = ev.Seq
-	}
-	s.mu.Unlock()
 
 	select {
 	case s.ch <- ev:
+		s.quality.Received++
 	default: // drop oldest
 		select {
 		case <-s.ch:
+			s.quality.Dropped++
 		default:
 		}
 		select {
 		case s.ch <- ev:
+			s.quality.Received++
 		default:
+			s.quality.Dropped++
 		}
-		s.mu.Lock()
-		s.quality.Dropped++
-		s.mu.Unlock()
-		return
 	}
-	s.mu.Lock()
-	s.quality.Received++
-	s.mu.Unlock()
 }
 
 // Close closes the channel. Idempotent.
 func (s *Subscription) Close() {
 	s.once.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
 		s.hub.mu.Lock()
 		delete(s.hub.subs, s)
 		s.hub.mu.Unlock()
+		s.mu.Lock()
+		s.closed = true
+		close(s.done)
 		close(s.ch)
+		s.mu.Unlock()
 	})
 }
 

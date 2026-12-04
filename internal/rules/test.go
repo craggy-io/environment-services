@@ -29,13 +29,16 @@ type testRun struct {
 // callbacks fire at their intervals between event timestamps, so backtest
 // output equals the live run on the same recording (phase 4 acceptance).
 func (e *Engine) Test(ctx context.Context, src []byte, params map[string]any, events []envspec.SignalEvent) (TestResult, error) {
+	ordered := append([]envspec.SignalEvent(nil), events...)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Time.Before(ordered[j].Time) })
+
 	vc := &virtualClock{}
-	if len(events) > 0 {
-		vc.set(events[0].Time)
+	if len(ordered) > 0 {
+		vc.set(ordered[0].Time)
 	} else {
 		vc.set(time.Unix(0, 0))
 	}
-	decl, cs, err := e.compile(src, params, vc.now)
+	decl, cs, err := e.compile(ctx, src, params, vc.now)
 	if err != nil {
 		return TestResult{}, err
 	}
@@ -46,9 +49,6 @@ func (e *Engine) Test(ctx context.Context, src []byte, params map[string]any, ev
 	}
 	run := &testRun{}
 	cs.recorder = run
-
-	ordered := append([]envspec.SignalEvent(nil), events...)
-	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Time.Before(ordered[j].Time) })
 
 	// Timer schedule seeded from the first event (or epoch).
 	start := vc.now()

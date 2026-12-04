@@ -108,17 +108,19 @@ func (r *fakeRun) Record(ctx context.Context, ev envcap.Evidence) error {
 var testOwner = envspec.Owner{ID: "agent:test", Session: "s1", Job: "owner-job-not-a-registry-job"}
 
 type fakeManager struct {
-	mu       sync.Mutex
-	seq      int
-	byKey    map[string]string
-	envs     map[string]*fakeEnv
-	provErr  error
-	pins     map[string]envcap.PinRecord
-	pinErr   map[string]error
-	events   []envspec.SignalEvent
-	execFn   func(envID string, argv []string) envcap.ExecResult
-	typed    []string
-	borrowed []string
+	mu          sync.Mutex
+	seq         int
+	byKey       map[string]string
+	envs        map[string]*fakeEnv
+	provErr     error
+	pins        map[string]envcap.PinRecord
+	pinErr      map[string]error
+	events      []envspec.SignalEvent
+	execFn      func(envID string, argv []string) envcap.ExecResult
+	execErr     error
+	typed       []string
+	borrowed    []string
+	rulesLoaded int
 }
 
 type fakeEnv struct {
@@ -266,7 +268,7 @@ func (f *fakeManager) ExecEnv(ctx context.Context, id string, cmd envspec.Cmd) (
 		return envcap.ExecResult{}, err
 	}
 	if f.execFn != nil {
-		return f.execFn(id, cmd.Argv), nil
+		return f.execFn(id, cmd.Argv), f.execErr
 	}
 	if len(cmd.Argv) == 2 && cmd.Argv[0] == "cat" {
 		body, ok := e.files[strings.TrimPrefix(cmd.Argv[1], "/work/")]
@@ -542,6 +544,7 @@ func (f *fakeManager) CaptureSignals(sel envspec.Selector, where map[string]any,
 }
 
 func (f *fakeManager) LoadRule(ctx context.Context, source []byte, codeRef string, params map[string]any) (string, error) {
+	f.rulesLoaded++
 	if strings.Contains(string(source), "badrule") {
 		return "", errors.New("compile: undefined badrule")
 	}
@@ -1056,5 +1059,104 @@ func TestProgressCarriesStructuredFields(t *testing.T) {
 	}
 	if !sawComplete {
 		t.Fatal("no complete progress event")
+	}
+}
+
+func TestNilManagerReturnsUnavailableNotPanic(t *testing.T) {
+	reg := registry.New()
+	defer reg.Close()
+	if err := reg.Add(envcap.Capabilities(envcap.Deps{
+		Owner: func(ctx context.Context) (envspec.Owner, error) { return testOwner, nil },
+	})...); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"env.get", `{"env":"env_1"}`},
+		{"env.release", `{"env":"env_1"}`},
+		{"env.exec", `{"env":"env_1","argv":["true"]}`},
+		{"signals.pin", `{"env":"env_1","stream":"env.process@1"}`},
+		{"env.android.input", `{"env":"env_1","tap":[1,2]}`},
+	} {
+		_, err := reg.Invoke(ctx, tc.name, []byte(tc.in))
+		if registry.CodeOf(err) != registry.Unavailable {
+			t.Errorf("%s with nil Manager: err=%v (code=%s), want unavailable", tc.name, err, registry.CodeOf(err))
+		}
+	}
+}
+
+func TestAuthAndValidationAndExecTimeout(t *testing.T) {
+	reg, mgr, art := setupSet(t)
+	ctx := context.Background()
+	envID := call(t, reg, "env.provision", map[string]any{"profile": "linux-tools"})["env"].(string)
+
+	// signals.streams.list rejects foreign env.
+	if _, err := reg.Invoke(ctx, "signals.streams.list", []byte(`{"env":"env_foreign"}`)); err == nil {
+		t.Fatal("signals.streams.list succeeded for foreign env")
+	}
+	// rules.unload rejects unrecorded rule instance.
+	if _, err := reg.Invoke(ctx, "rules.unload", []byte(`{"rule_instance":"rinst_unknown"}`)); registry.CodeOf(err) != registry.NotFound {
+		t.Fatalf("rules.unload unknown = %v, want not_found", err)
+	}
+	// Malformed timestamps/durations return invalid.
+	for _, tc := range []struct {
+		cap string
+		in  string
+	}{
+		{"signals.query", `{"within":"notaduration"}`},
+		{"signals.query", `{"from":"not-a-time"}`},
+		{"signals.capture", `{"before":"bad"}`},
+		{"rules.test", `{"source":"rule(name='x',version=1)","within":"bad"}`},
+	} {
+		if _, err := reg.Invoke(ctx, tc.cap, []byte(tc.in)); registry.CodeOf(err) != registry.Invalid {
+			t.Errorf("%s(%s) = %v (code=%s), want invalid", tc.cap, tc.in, err, registry.CodeOf(err))
+		}
+	}
+
+	// Empty slices serialize as [] rather than null.
+	stRaw, err := reg.Invoke(ctx, "env.status", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"collectors":[]`, `"pins":[]`, `"rules":[]`} {
+		if !strings.Contains(string(stRaw), field) {
+			t.Errorf("env.status missing non-null empty array %s: %s", field, stRaw)
+		}
+	}
+
+	// Exec command timeout returns partial output + timed_out:true (when caller ctx is not cancelled).
+	bigOut := []byte(strings.Repeat("é", 40000)) // 80000 bytes (>64KiB), multi-byte UTF-8
+	mgr.execFn = func(id string, argv []string) envcap.ExecResult {
+		return envcap.ExecResult{ProcID: "proc_t", Stdout: bigOut, Stderr: nil, Exit: 1}
+	}
+	mgr.execErr = context.DeadlineExceeded
+	out := call(t, reg, "env.exec", map[string]any{"env": envID, "argv": []string{"sleep", "10"}, "timeout_seconds": 1})
+	if out["timed_out"] != true || out["truncated"] != true {
+		t.Fatalf("timed out exec = %v", out)
+	}
+	if out["stdout_artifact"] == nil || out["stderr_artifact"] != nil {
+		t.Fatalf("expected only stdout_artifact staged when stderr empty, got stdout=%v stderr=%v", out["stdout_artifact"], out["stderr_artifact"])
+	}
+	_ = art
+	mgr.execErr = nil
+
+	// rules.load must check owner before calling LoadRule.
+	regNoOwner := registry.New()
+	defer regNoOwner.Close()
+	mgr2 := newFakeManager()
+	if err := regNoOwner.Add(envcap.Capabilities(envcap.Deps{
+		Manager: mgr2,
+		Owner:   func(ctx context.Context) (envspec.Owner, error) { return envspec.Owner{}, errors.New("no auth") },
+	})...); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regNoOwner.Invoke(ctx, "rules.load", []byte(`{"source":"rule(name='x',version=1)"}`)); err == nil {
+		t.Fatal("rules.load without owner should fail")
+	}
+	if mgr2.rulesLoaded != 0 {
+		t.Fatalf("LoadRule was called despite owner failure")
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"time"
 
@@ -83,6 +84,8 @@ func (c *logsCollector) Run(ctx context.Context, params json.RawMessage, out sig
 	return err
 }
 
+const maxDockerFrameSize = 16 << 20 // 16 MiB cap against corrupt frame lengths
+
 // scanDockerFrames reads Docker's 8-byte framed log stream line-wise.
 func scanDockerFrames(r io.Reader, fn func(stream, line string)) error {
 	br := bufio.NewReader(r)
@@ -95,6 +98,9 @@ func scanDockerFrames(r io.Reader, fn func(stream, line string)) error {
 			return err
 		}
 		size := binary.BigEndian.Uint32(hdr[4:8])
+		if size > maxDockerFrameSize {
+			return fmt.Errorf("docker: frame size %d exceeds limit %d", size, maxDockerFrameSize)
+		}
 		stream := "stdout"
 		if hdr[0] == 2 {
 			stream = "stderr"
@@ -165,7 +171,10 @@ func (r *resourcesCollector) sample(ctx context.Context) (envspec.ResourcesData,
 	cpuDelta := float64(st.CPUStats.CPUUsage.TotalUsage) - float64(st.PreCPUStats.CPUUsage.TotalUsage)
 	sysDelta := float64(st.CPUStats.SystemUsage) - float64(st.PreCPUStats.SystemUsage)
 	if sysDelta > 0 && cpuDelta >= 0 {
-		cpus := float64(len(st.CPUStats.CPUUsage.PercpuUsage))
+		cpus := float64(st.CPUStats.OnlineCPUs)
+		if cpus == 0 {
+			cpus = float64(len(st.CPUStats.CPUUsage.PercpuUsage))
+		}
 		if cpus == 0 {
 			cpus = 1
 		}
@@ -310,7 +319,7 @@ func (f *fsActivityCollector) Run(ctx context.Context, params json.RawMessage, o
 	}
 	roots := make([]string, len(p.Roots))
 	for idx, r := range p.Roots {
-		roots[idx] = "/proc/1/root" + r
+		roots[idx] = path.Join("/proc/1/root", r)
 	}
 	args := append([]string{"inotifywait", "-m", "-r", "-q", "--format", "%w|%e|%f",
 		"-e", "create,modify,delete,moved_from,moved_to,attrib,open"}, roots...)

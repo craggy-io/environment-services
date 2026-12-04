@@ -18,6 +18,10 @@ type Options struct {
 	Workers  int  // receive fan-out for ConcurrentSinks; default 8
 	Progress func(envspec.Progress)
 
+	// ExtraFiles are extra in-memory regular files (path -> content)
+	// written into the tar stream before EOF (e.g. .craggy-delete).
+	ExtraFiles map[string][]byte
+
 	// MaxBytes and MaxFiles bound a receive (ReadTar) so a compromised
 	// peer cannot fill the host disk. Zero uses the defaults.
 	MaxBytes int64

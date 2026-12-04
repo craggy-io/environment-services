@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
@@ -60,18 +62,31 @@ func costOf(ad adapter.Adapter, merged envspec.Spec) adapter.Cost {
 	return adapter.Cost{Pool: pool, CPUs: merged.Resources.CPUs, MemoryMB: merged.Resources.MemoryMB, DiskMB: merged.Resources.DiskMB}
 }
 
-// fitsLocked reports whether cost fits the pool given SUM reservations.
+// fits reports whether cost fits the pool given SUM reservations split by phase.
 // Callers hold provMu so check+insert are atomic against other provisions.
 func (m *Manager) fits(cost adapter.Cost) (fits bool, impossible bool, err error) {
 	pc := m.PoolCapacity(cost.Pool)
 	if cost.MemoryMB > pc.MemoryMB || (cost.CPUs > 0 && cost.CPUs > pc.CPUs) {
 		return false, true, nil
 	}
-	availMem := pc.MemoryMB - pc.ReservedMemoryMB
-	if pc.FreeMB-pc.ReservedMemoryMB < availMem && pc.FreeMB > 0 {
-		availMem = pc.FreeMB - pc.ReservedMemoryMB
+	byPhase, err := m.store.ReservedCostByPhase(cost.Pool)
+	if err != nil {
+		return false, false, err
 	}
-	availCPU := pc.CPUs - pc.ReservedCPUs
+	totalMem := byPhase.AcquiringMemMB + byPhase.PresentMemMB
+	totalCPU := byPhase.AcquiringCPUs + byPhase.PresentCPUs
+	availMem := pc.MemoryMB - totalMem
+	// Measured host free RAM already reflects present envs; only acquiring
+	// reservations have yet to allocate. Gate on hostmon's `have` flag rather
+	// than pc.FreeMB > 0 so an exhausted host (FreeMB == 0) is rejected.
+	if m.cfg.Host != nil && cost.Pool == envspec.PoolHost {
+		if _, have := m.cfg.Host.Latest(); have {
+			if measured := pc.FreeMB - byPhase.AcquiringMemMB; measured < availMem {
+				availMem = measured
+			}
+		}
+	}
+	availCPU := pc.CPUs - totalCPU
 	return cost.MemoryMB <= availMem && (cost.CPUs == 0 || cost.CPUs <= availCPU), false, nil
 }
 
@@ -147,6 +162,21 @@ func (m *Manager) acquire(ctx context.Context, o envspec.Owner, s envspec.Spec, 
 			"provision a kind with a registered adapter (%s)", m.driverKinds())
 	}
 
+	// Start-on-need cold start: when a BackendStarter is registered (e.g.
+	// Docker Desktop stopped at boot) and pool capacity is still 0, bring the
+	// backend up and refresh capacity BEFORE admission rejects as impossible.
+	if !attach {
+		if _, starts := ad.(adapter.BackendStarter); starts {
+			cost := costOf(ad, merged)
+			pc := m.PoolCapacity(cost.Pool)
+			if pc.MemoryMB == 0 && pc.CPUs == 0 {
+				if err := m.ensureBackend(ctx, merged.Kind, ad, report); err != nil {
+					return Handle{}, MarkAs(ErrBackendDown, err)
+				}
+			}
+		}
+	}
+
 	e, lease, err := m.insertAcquire(ctx, acquireInsert{
 		owner: o, merged: merged, profile: profileName, profileDef: ps.p,
 		key: key, digest: digest, scope: scope, attach: attach, ad: ad,
@@ -189,12 +219,23 @@ type acquireInsert struct {
 	warm       bool // system warm-pool provision: unowned, no join
 }
 
-// insertAcquire performs, serialised: idempotent join, warm claim,
-// quotas, admission wait, and the durable tx1 insert.
+// insertAcquire performs, serialised: idempotent join, quotas, warm claim,
+// admission wait (evicting idle warm envs when needed), and the durable tx1 insert.
 func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.Env, store.Lease, error) {
 	cost := costOf(in.ad, in.merged)
+	var lastQueueReport time.Time
 	for {
+		if err := ctx.Err(); err != nil {
+			return store.Env{}, store.Lease{}, err
+		}
 		m.provMu.Lock()
+		m.mu.Lock()
+		closed := m.closed
+		m.mu.Unlock()
+		if closed {
+			m.provMu.Unlock()
+			return store.Env{}, store.Lease{}, ErrClosed
+		}
 		// Idempotent join.
 		if in.key != "" && !in.warm {
 			existing, err := m.store.OperationByKey(in.scope, in.key)
@@ -219,6 +260,18 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 				return m.joinAcquire(ctx, existing)
 			}
 		}
+		// Quotas (enforced before warm claim so warm envs cannot bypass owner/session limits).
+		rows, err := m.store.ListLiveEnvs()
+		if err != nil {
+			m.provMu.Unlock()
+			return store.Env{}, store.Lease{}, err
+		}
+		if !in.warm {
+			if err := checkQuotas(m.cfg.Quotas, rows, in.owner, in.merged.Kind); err != nil {
+				m.provMu.Unlock()
+				return store.Env{}, store.Lease{}, err
+			}
+		}
 		// Warm claim.
 		if !in.warm && !in.attach && warmEligible(in.merged, in.profileDef) {
 			now := m.now()
@@ -230,30 +283,21 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 				ID: envspec.NewID("op_"), Kind: store.OpProvision, OwnerScope: in.scope,
 				RequestKey: in.key, RequestDigest: in.digest, Created: now, Updated: now,
 			}
-			e, lease, won, err := m.store.ClaimWarm(in.profile, in.owner, envspec.NewID("lease_"), exp, claimOp, now)
+			e, lease, won, err := m.store.ClaimWarm(in.profile, in.owner, in.merged, envspec.NewID("lease_"), exp, claimOp, now)
 			if err != nil {
 				m.provMu.Unlock()
 				return store.Env{}, store.Lease{}, err
 			}
 			if won {
 				m.provMu.Unlock()
-				m.onWarmClaimed(e)
-				if in.report != nil {
-					in.report(envspec.Progress{Op: "provision", Stage: "warm-claim", EnvID: e.ID, Message: "claimed warm instance"})
+				if m.onWarmClaimed(ctx, e, claimOp, in.key) {
+					if in.report != nil {
+						in.report(envspec.Progress{Op: "provision", Stage: "warm-claim", EnvID: e.ID, Message: "claimed warm instance"})
+					}
+					return e, lease, nil
 				}
-				return e, lease, nil
-			}
-		}
-		// Quotas.
-		rows, err := m.store.ListEnvs()
-		if err != nil {
-			m.provMu.Unlock()
-			return store.Env{}, store.Lease{}, err
-		}
-		if !in.warm {
-			if err := checkQuotas(m.cfg.Quotas, rows, in.owner, in.merged.Kind); err != nil {
-				m.provMu.Unlock()
-				return store.Env{}, store.Lease{}, err
+				// Claimed warm env was dead; cleaned up, retry loop to claim another or provision normally.
+				continue
 			}
 		}
 		// Admission.
@@ -270,12 +314,31 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 				"request a smaller profile or increase the %s pool capacity", cost.Pool)
 		}
 		if !fits {
+			// Reclaim the oldest idle warm env on this pool before queueing or failing.
+			if !in.warm {
+				var victim *store.Env
+				for i := range rows {
+					if rows[i].Warm && rows[i].CostPool == cost.Pool && rows[i].Phase == envspec.StatePresent && rows[i].Desired == store.DesiredPresent {
+						victim = &rows[i]
+						break
+					}
+				}
+				if victim != nil {
+					_, relOp, rerr := m.store.BeginRelease(*victim, m.newOp(*victim, store.OpRelease, "", ""), m.now())
+					m.provMu.Unlock()
+					if rerr == nil && relOp.ID != "" {
+						_ = m.driveRelease(ctx, victim.ID, relOp, true)
+					}
+					continue
+				}
+			}
 			if in.noWait || in.warm {
 				m.provMu.Unlock()
 				return store.Env{}, store.Lease{}, fmt.Errorf("%w: %s pool is full", ErrNoCapacity, cost.Pool)
 			}
 			m.provMu.Unlock()
-			if in.report != nil {
+			if in.report != nil && (lastQueueReport.IsZero() || time.Since(lastQueueReport) >= 2*time.Second) {
+				lastQueueReport = time.Now()
 				pc := m.PoolCapacity(cost.Pool)
 				in.report(envspec.Progress{Op: "provision", Stage: "queued", QueuePosition: 1,
 					RequestedCPUs: cost.CPUs, RequestedMemoryMB: cost.MemoryMB,
@@ -286,6 +349,8 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 			select {
 			case <-ctx.Done():
 				return store.Env{}, store.Lease{}, ctx.Err()
+			case <-m.ctx.Done():
+				return store.Env{}, store.Lease{}, ErrClosed
 			case <-time.After(25 * time.Millisecond):
 			}
 			continue
@@ -359,57 +424,124 @@ func warmEligible(merged envspec.Spec, p envspec.Profile) bool {
 	if len(merged.Creds) > 0 || len(merged.Signals) > 0 {
 		return false
 	}
-	if p.Build == nil && merged.Image != p.Image {
+	def, err := mergeSpec(p, envspec.Spec{Profile: p.Name})
+	if err != nil {
 		return false
 	}
-	if merged.Resources != p.Resources && p.Resources != (envspec.Resources{}) {
-		// merged carries profile defaults; a caller override differs.
-		if merged.Resources.CPUs != p.Resources.CPUs || merged.Resources.MemoryMB != p.Resources.MemoryMB {
-			return false
-		}
+	if merged.Image != def.Image ||
+		merged.Network != def.Network ||
+		merged.PublishedTCPPort != def.PublishedTCPPort ||
+		merged.Resources != def.Resources {
+		return false
 	}
-	if merged.Params["avd.writable"] != p.Params["avd.writable"] ||
-		merged.Params["avd.foreground"] != p.Params["avd.foreground"] {
+	if !maps.Equal(merged.Labels, def.Labels) || !maps.Equal(merged.Params, def.Params) {
+		return false
+	}
+	if !androidOptionsEqual(merged.Android, def.Android) || !hostOptionsEqual(merged.Host, def.Host) {
 		return false
 	}
 	return true
 }
 
-// onWarmClaimed rebuilds runtime state for a claimed warm env under its
-// new generation and tops the pool back up.
-func (m *Manager) onWarmClaimed(e store.Env) {
+func androidOptionsEqual(a, b *envspec.AndroidOptions) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.API != b.API || a.Image != b.Image || a.Root != b.Root || a.ProxyCA != b.ProxyCA || a.Repair != b.Repair || a.ABI != b.ABI {
+		return false
+	}
+	if (a.Frida == nil) != (b.Frida == nil) {
+		return false
+	}
+	if a.Frida != nil && *a.Frida != *b.Frida {
+		return false
+	}
+	return true
+}
+
+func hostOptionsEqual(a, b *envspec.HostOptions) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return slices.Equal(a.Path, b.Path) && maps.Equal(a.Env, b.Env)
+}
+
+// onWarmClaimed verifies the claimed warm instance is still alive, rebuilds
+// runtime state under its new generation, and tops the pool back up. Returns
+// false (cleaning up the dead env and freeing requestKey) if the warm env is
+// no longer present so the caller can fall back to normal provisioning.
+func (m *Manager) onWarmClaimed(ctx context.Context, e store.Env, claimOp store.Operation, requestKey string) bool {
+	failDead := func(absent bool) {
+		if requestKey != "" {
+			_ = m.store.ForgetRequestKey(claimOp.ID)
+		}
+		m.dropRuntime(e.ID, ErrEnvironmentLost)
+		if absent {
+			_, _ = m.store.MarkFailed(e, "", "warm instance absent on claim", m.now())
+		} else {
+			_, _, _ = m.store.BeginRelease(e, m.newOp(e, store.OpRelease, "", ""), m.now())
+		}
+		m.startTopUpWarmPools()
+	}
+
+	ad, ok := m.adapterForEnv(e)
+	if !ok {
+		failDead(false)
+		return false
+	}
+	oc := adapter.OpContext{EnvID: e.ID, Generation: e.Generation}
+	obs, oerr := ad.Observe(ctx, oc, refOf(e))
+	if oerr != nil || obs.Presence != adapter.Present {
+		failDead(oerr == nil && obs.Presence == adapter.Absent)
+		return false
+	}
+
 	// The old runtime object belongs to the previous generation: drop
 	// it and build a fresh one around the same instance.
 	old := m.refreshRuntimeEnv(e.ID)
 	m.dropRuntime(e.ID, ErrClosed)
-	ad, ok := m.adapterForEnv(e)
-	if !ok {
-		return
-	}
 	var inst adapter.Instance
 	if old != nil {
 		inst = old.inst
 	} else if c, isC := ad.(adapter.Creator); isC {
-		inst, _ = c.Open(m.ctx, adapter.OpContext{EnvID: e.ID, Generation: e.Generation}, refOf(e))
+		inst, _ = c.Open(ctx, oc, refOf(e))
 	}
-	if inst != nil {
-		r := newRuntime(e.ID, e.Generation, inst, ad)
-		oc := adapter.OpContext{EnvID: e.ID, Generation: e.Generation}
-		if obs, err := ad.Observe(m.ctx, oc, refOf(e)); err == nil {
-			r.lastObs = obs
-		}
-		m.putRuntime(r)
-		m.acts.declareForEnv(e, r)
-		m.acts.wakeUp()
+	if inst == nil {
+		failDead(false)
+		return false
 	}
-	go m.topUpWarmPools()
+	r := newRuntime(e.ID, e.Generation, inst, ad)
+	r.lastObs = obs
+	m.putRuntime(r)
+	m.acts.declareForEnv(e, r)
+	m.acts.wakeUp()
+	m.startTopUpWarmPools()
+	return true
 }
 
 // driveAcquire dispatches Create/Attach and walks the readiness
 // barriers. It is used by the synchronous Provision call and, through
 // resumeAcquire, by recovery.
 func (m *Manager) driveAcquire(ctx context.Context, e store.Env, op store.Operation, ad adapter.Adapter, report func(envspec.Progress)) error {
-	unlock := m.lockDrive(e.ID)
+	// Cancel acquire if the manager begins closing so ShutdownDrain is not blocked.
+	acqCtx, cancelAcq := context.WithCancel(ctx)
+	stopWatch := context.AfterFunc(m.ctx, cancelAcq)
+	defer func() {
+		stopWatch()
+		cancelAcq()
+	}()
+	ctx = acqCtx
+
+	unlock, err := m.lockDrive(ctx, e.ID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if report == nil {
 		report = func(envspec.Progress) {}
@@ -451,16 +583,16 @@ func (m *Manager) driveAcquire(ctx context.Context, e store.Env, op store.Operat
 	_ = m.store.UpdateOperation(op, m.now())
 
 	if err := m.ensureBackend(ctx, merged.Kind, ad, report); err != nil {
-		return m.failAcquire(e, op, MarkAs(ErrBackendDown, err), false)
+		return m.failAcquire(ctx, e, op, MarkAs(ErrBackendDown, err), false)
 	}
-	// Container profile images: build/pull before create.
-	if !attach && merged.Kind == envspec.Container {
+	// Container profile images: build/pull before create unless caller overrode Image.
+	if !attach && merged.Kind == envspec.Container && merged.Image == "" {
 		m.mu.Lock()
 		ps := m.profiles[e.Profile]
 		m.mu.Unlock()
 		if ps != nil && ps.p.Build != nil {
 			if err := m.ensureProfileImage(ctx, e.Profile, report); err != nil {
-				return m.failAcquire(e, op, fmt.Errorf("profile %s image: %w", e.Profile, err), false)
+				return m.failAcquire(ctx, e, op, fmt.Errorf("profile %s image: %w", e.Profile, err), false)
 			}
 			m.mu.Lock()
 			if ps2 := m.profiles[e.Profile]; ps2 != nil && ps2.imageRef != "" {
@@ -470,7 +602,7 @@ func (m *Manager) driveAcquire(ctx context.Context, e store.Env, op store.Operat
 		}
 	}
 	if err := ad.Validate(ctx, oc, merged); err != nil {
-		return m.failAcquire(e, op, err, false)
+		return m.failAcquire(ctx, e, op, err, false)
 	}
 
 	progressWithID := func(p envspec.Progress) {
@@ -487,19 +619,22 @@ func (m *Manager) driveAcquire(ctx context.Context, e store.Env, op store.Operat
 	r := m.refreshRuntimeEnv(e.ID)
 	var inst adapter.Instance
 	var dispatchErr error
+	dispatched := false
 	if r != nil && r.generation == e.Generation {
 		inst = r.inst
 	} else if attach {
 		att, ok := ad.(adapter.Attacher)
 		if !ok {
-			return m.failAcquire(e, op, fmt.Errorf("%w: adapter cannot attach", adapter.ErrUnsupported), false)
+			return m.failAcquire(ctx, e, op, fmt.Errorf("%w: adapter cannot attach", adapter.ErrUnsupported), false)
 		}
+		dispatched = true
 		inst, dispatchErr = att.Attach(ctx, oc, merged, progressWithID)
 	} else {
 		cr, ok := ad.(adapter.Creator)
 		if !ok {
-			return m.failAcquire(e, op, fmt.Errorf("%w: adapter cannot create", adapter.ErrUnsupported), false)
+			return m.failAcquire(ctx, e, op, fmt.Errorf("%w: adapter cannot create", adapter.ErrUnsupported), false)
 		}
+		dispatched = true
 		inst, dispatchErr = cr.Create(ctx, oc, merged, progressWithID)
 	}
 
@@ -531,10 +666,10 @@ func (m *Manager) driveAcquire(ctx context.Context, e store.Env, op store.Operat
 	}
 
 	if dispatchErr != nil {
-		return m.failAcquire(e, op, MarkAs(ErrDriver, dispatchErr), inst != nil)
+		return m.failAcquire(ctx, e, op, MarkAs(ErrDriver, dispatchErr), dispatched || inst != nil)
 	}
 	if inst == nil {
-		return m.failAcquire(e, op, fmt.Errorf("%w: adapter returned no instance", ErrDriver), false)
+		return m.failAcquire(ctx, e, op, fmt.Errorf("%w: adapter returned no instance", ErrDriver), dispatched)
 	}
 
 	// Release may have landed during dispatch: desired wins.
@@ -545,7 +680,7 @@ func (m *Manager) driveAcquire(ctx context.Context, e store.Env, op store.Operat
 		op.Outcome, op.Error = store.OutcomeFailed, "released during provisioning"
 		_ = m.store.UpdateOperation(op, m.now())
 		if rel, err := m.store.OpenOperation(e.ID, store.OpRelease); err == nil {
-			_ = m.driveReleaseInner(ctx, e.ID, rel, false, false)
+			_ = m.driveReleaseInner(ctx, e.ID, rel, true, false)
 		}
 		return fmt.Errorf("%w: environment %s released during provisioning", envspec.ErrConflict, e.ID)
 	}
@@ -567,7 +702,7 @@ func (m *Manager) finishAcquire(ctx context.Context, e store.Env, op store.Opera
 	r.mu.Unlock()
 	switch obs.Presence {
 	case adapter.Absent:
-		return m.failAcquire(e, op, fmt.Errorf("%w: created resource not observable", ErrEnvironmentLost), false)
+		return m.failAcquire(ctx, e, op, fmt.Errorf("%w: created resource not observable", ErrEnvironmentLost), false)
 	case adapter.Unknown:
 		op.Outcome = store.OutcomeUnknown
 		op.Phase = "verify"
@@ -593,14 +728,14 @@ func (m *Manager) finishAcquire(ctx context.Context, e store.Env, op store.Opera
 			_ = m.store.SetCondition(e.ID, e.Generation, envspec.Condition{
 				Name: "creds_ready", Status: envspec.ConditionFalse, Reason: ReasonCredentialsFailed,
 				ObservedAt: m.now(), Detail: m.redact(err.Error())})
-			return m.failAcquire(e, op, MarkAs(ErrCredentials, err), true)
+			return m.failAcquire(ctx, e, op, MarkAs(ErrCredentials, err), true)
 		}
 	}
 	_ = m.store.SetCondition(e.ID, e.Generation, envspec.Condition{
 		Name: "creds_ready", Status: envspec.ConditionTrue, Reason: "injected", ObservedAt: m.now()})
 
 	if err := m.acts.waitRequired(ctx, e.ID, e.Generation); err != nil {
-		return m.failAcquire(e, op, err, true)
+		return m.failAcquire(ctx, e, op, err, true)
 	}
 
 	if fresh, ferr := m.freshEnv(e.ID); ferr == nil {
@@ -611,7 +746,7 @@ func (m *Manager) finishAcquire(ctx context.Context, e store.Env, op store.Opera
 			// Desired flipped under us: feed the release op.
 			if fresh, ferr := m.freshEnv(e.ID); ferr == nil && fresh.Desired == store.DesiredReleased {
 				if rel, rerr := m.store.OpenOperation(e.ID, store.OpRelease); rerr == nil {
-					_ = m.driveReleaseInner(ctx, e.ID, rel, false, false)
+					_ = m.driveReleaseInner(ctx, e.ID, rel, true, false)
 				}
 			}
 			return fmt.Errorf("%w: environment %s changed during provisioning", envspec.ErrConflict, e.ID)
@@ -624,7 +759,7 @@ func (m *Manager) finishAcquire(ctx context.Context, e store.Env, op store.Opera
 // failAcquire resolves a failed dispatch/barrier: confirm presence,
 // then either fail terminally (nothing exists), schedule cleanup
 // (something exists), or park the op as unknown (backend down).
-func (m *Manager) failAcquire(e store.Env, op store.Operation, cause error, mayExist bool) error {
+func (m *Manager) failAcquire(ctx context.Context, e store.Env, op store.Operation, cause error, mayExist bool) error {
 	if fresh, err := m.freshEnv(e.ID); err == nil {
 		e = fresh
 	}
@@ -632,7 +767,7 @@ func (m *Manager) failAcquire(e store.Env, op store.Operation, cause error, mayE
 		op.Outcome, op.Error = store.OutcomeFailed, cause.Error()
 		_ = m.store.UpdateOperation(op, m.now())
 		if rel, err := m.store.OpenOperation(e.ID, store.OpRelease); err == nil {
-			_ = m.driveReleaseInner(m.ctx, e.ID, rel, false, false)
+			_ = m.driveReleaseInner(m.ctx, e.ID, rel, true, false)
 		}
 		return cause
 	}
@@ -653,13 +788,14 @@ func (m *Manager) failAcquire(e store.Env, op store.Operation, cause error, mayE
 	switch presence {
 	case adapter.Present:
 		// Something exists: the cleanup obligation takes over and the
-		// provision op records the failure.
+		// provision op records the failure. Force=true so a failed acquire is
+		// never returned to the warm pool.
 		op.Outcome, op.Error = store.OutcomeFailed, cause.Error()
 		_ = m.store.UpdateOperation(op, m.now())
 		m.emit("env.failed", e.ID, m.failureData(FailureReason(cause), cause, map[string]any{"op": op.ID}))
 		_, rel, err := m.store.BeginRelease(e, m.newOp(e, store.OpRelease, "", ""), m.now())
 		if err == nil && rel.ID != "" {
-			_ = m.driveReleaseInner(m.ctx, e.ID, rel, false, false)
+			_ = m.driveReleaseInner(m.ctx, e.ID, rel, true, false)
 		}
 		return cause
 	case adapter.Unknown:
@@ -675,7 +811,9 @@ func (m *Manager) failAcquire(e store.Env, op store.Operation, cause error, mayE
 				_, _ = m.store.MarkFailed(fresh, op.ID, cause.Error(), m.now())
 			}
 		}
+		_, _ = m.endCreds(ctx, e.ID)
 		m.dropRuntime(e.ID, cause)
+		m.forgetRedactor(e.ID)
 		return cause
 	}
 }
@@ -683,6 +821,11 @@ func (m *Manager) failAcquire(e store.Env, op store.Operation, cause error, mayE
 // resumeAcquire re-drives a pending provision/attach op after restart
 // or backoff: re-observe first, never blindly re-dispatch.
 func (m *Manager) resumeAcquire(ctx context.Context, e store.Env, op store.Operation) error {
+	if e.Desired == store.DesiredReleased {
+		op.Outcome, op.Error = store.OutcomeFailed, "released during provisioning"
+		_ = m.store.UpdateOperation(op, m.now())
+		return nil
+	}
 	ad, ok := m.adapterForEnv(e)
 	if !ok {
 		return nil
@@ -746,6 +889,9 @@ func (m *Manager) topUpWarmPools() {
 	}
 	m.mu.Unlock()
 	for _, name := range names {
+		if m.ctx.Err() != nil {
+			return
+		}
 		m.warmMu.Lock()
 		if m.warming[name] {
 			m.warmMu.Unlock()
@@ -761,6 +907,9 @@ func (m *Manager) topUpWarmPools() {
 }
 
 func (m *Manager) topUpOne(name string) {
+	if m.ctx.Err() != nil {
+		return
+	}
 	m.mu.Lock()
 	ps := m.profiles[name]
 	m.mu.Unlock()
@@ -768,7 +917,7 @@ func (m *Manager) topUpOne(name string) {
 		return
 	}
 	want := ps.p.Warm
-	rows, err := m.store.ListEnvs()
+	rows, err := m.store.ListLiveEnvs()
 	if err != nil {
 		return
 	}
@@ -779,6 +928,9 @@ func (m *Manager) topUpOne(name string) {
 		}
 	}
 	for i := have; i < want; i++ {
+		if m.ctx.Err() != nil {
+			return
+		}
 		if err := m.provisionWarm(name); err != nil {
 			return
 		}

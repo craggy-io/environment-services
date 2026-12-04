@@ -406,8 +406,10 @@ const (
 	// the root is absent.
 	listRootScript = `r=$1; [ -e "$r" ] || [ -L "$r" ] || exit 3; exec find "$r" -xdev -print0`
 	// statPathsScript prints "mode uid gid nlink size mtime ctime inode
-	// label" per path, or "?" when the path is gone.
-	statPathsScript = `for f; do stat -c '%f %u %g %h %s %Y %Z %i %C' -- "$f" 2>/dev/null || echo '?'; done`
+	// label" per path, or "?" when the path is gone. Fast-path runs one
+	// batched `stat` for the whole slice (1 fork instead of 256) and falls
+	// back to per-file `stat` only if any path disappeared mid-batch.
+	statPathsScript = `out=$(stat -c '%f %u %g %h %s %Y %Z %i %C' -- "$@" 2>/dev/null) && [ "$(printf '%s\n' "$out" | wc -l)" = "$#" ] && printf '%s\n' "$out" || { for f; do stat -c '%f %u %g %h %s %Y %Z %i %C' -- "$f" 2>/dev/null || echo '?'; done; }`
 	// hashPathsScript prints a regular file's sha256, "-" for a path no
 	// longer a regular file, or "!" when it could not be read.
 	hashPathsScript = `for f; do if [ -f "$f" ] && [ ! -L "$f" ]; then s=$(sha256sum < "$f" 2>/dev/null) && echo "${s%% *}" || echo '!'; else echo '-'; fi; done`

@@ -5,6 +5,7 @@ package hostenv
 import (
 	"fmt"
 	"os/exec"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -14,11 +15,13 @@ import (
 // job is a named Windows Job Object, not kill-on-close, so processes
 // outlive the manager (rule 9) and Adopt can reopen it by name.
 type job struct {
+	mu   sync.RWMutex
 	h    windows.Handle
 	name string
 }
 
-func (j *job) adopt(int) {}
+func (j *job) adopt(int)   {}
+func (j *job) untrack(int) {}
 
 func createJob(name string, memMB int64, maxProcs uint32) (*job, error) {
 	name16, err := windows.UTF16PtrFromString(name)
@@ -54,6 +57,11 @@ func openJob(name string) (*job, error) {
 }
 
 func (j *job) setLimits(memMB int64, maxProcs uint32) error {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.h == 0 {
+		return fmt.Errorf("hostenv: job closed")
+	}
 	var basic windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	basic.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	// Deliberately NOT kill-on-close: remove that flag.
@@ -75,6 +83,11 @@ func (j *job) assign(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return fmt.Errorf("hostenv: process not started")
 	}
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.h == 0 {
+		return fmt.Errorf("hostenv: job closed")
+	}
 	ph, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
 		false, uint32(cmd.Process.Pid))
 	if err != nil {
@@ -85,10 +98,17 @@ func (j *job) assign(cmd *exec.Cmd) error {
 }
 
 func (j *job) terminate() error {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.h == 0 {
+		return nil
+	}
 	return windows.TerminateJobObject(j.h, 1)
 }
 
 func (j *job) close() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	if j.h != 0 {
 		windows.CloseHandle(j.h)
 		j.h = 0
@@ -108,6 +128,11 @@ type jobBasicAccounting struct {
 
 // accounting returns job CPU time and active process count.
 func (j *job) accounting() (cpuTime time.Duration, procs uint32, err error) {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	if j.h == 0 {
+		return 0, 0, fmt.Errorf("hostenv: job closed")
+	}
 	var acct jobBasicAccounting
 	err = windows.QueryInformationJobObject(j.h, windows.JobObjectBasicAccountingInformation,
 		uintptr(unsafe.Pointer(&acct)), uint32(unsafe.Sizeof(acct)), nil)

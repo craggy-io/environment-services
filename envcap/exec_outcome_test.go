@@ -72,6 +72,36 @@ func TestAndroidExecOutcome(t *testing.T) {
 			exit:   0,
 			wantOK: true,
 		},
+		{
+			name:   "am start brought to the front is not a failure",
+			argv:   []string{"am", "start", "-n", "com.example/.Main"},
+			exit:   0,
+			stdout: "Warning: Activity not started, its current task has been brought to the front",
+			wantOK: true,
+		},
+		{
+			name:       "su 0 wrapper unwraps am failure",
+			argv:       []string{"su", "0", "am", "start", "-n", "com.example/.Missing"},
+			exit:       0,
+			stderr:     "Error: Activity class {com.example/.Missing} does not exist.",
+			wantOK:     false,
+			wantReason: "Error: Activity class {com.example/.Missing} does not exist.",
+		},
+		{
+			name:       "sh -c su -c wrapper unwraps pm failure",
+			argv:       []string{"sh", "-c", "su -c 'pm grant com.example android.permission.CAMERA'"},
+			exit:       0,
+			stderr:     "java.lang.SecurityException: Package com.example has not requested permission",
+			wantOK:     false,
+			wantReason: "java.lang.SecurityException: Package com.example has not requested permission",
+		},
+		{
+			name:   "benign ErrorCount line is not a failure",
+			argv:   []string{"cmd", "package", "list"},
+			exit:   0,
+			stdout: "ErrorCount=0\nFailures: 0\npackage:com.example",
+			wantOK: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

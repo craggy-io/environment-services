@@ -323,6 +323,7 @@ type Instance struct {
 	job       *job
 
 	mu      sync.Mutex
+	stateMu sync.Mutex // serializes state file writes; lock order is stateMu -> mu
 	procs   []procRec
 	credEnv map[string]string
 	running map[int]*osexec.Cmd
@@ -341,9 +342,14 @@ func (i *Instance) Ref() adapter.Ref {
 func (i *Instance) LocalWorkspace() string { return i.workspace }
 
 func (i *Instance) saveState() error {
+	i.stateMu.Lock()
+	defer i.stateMu.Unlock()
+
 	i.mu.Lock()
-	st := instanceState{Env: i.envID, JobName: i.job.name, Workspace: i.workspace, Spec: i.spec, Procs: i.procs}
+	procs := append([]procRec(nil), i.procs...)
+	st := instanceState{Env: i.envID, JobName: i.job.name, Workspace: i.workspace, Spec: i.spec, Procs: procs}
 	i.mu.Unlock()
+
 	if err := os.MkdirAll(i.ad.InstancesDir, 0o755); err != nil {
 		return err
 	}
@@ -351,7 +357,29 @@ func (i *Instance) saveState() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(i.ad.statePath(i.envID), b, 0o644)
+	tmp, err := os.CreateTemp(i.ad.InstancesDir, i.envID+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, i.ad.statePath(i.envID)); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // LiveProcs returns recorded processes verified alive (PID+creation).

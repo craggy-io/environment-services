@@ -77,7 +77,10 @@ func (m *Manager) releaseForce(ctx context.Context, id string) error {
 // waits for an in-flight provision first; callers that ARE that
 // provision (its release handoff) must pass false or they self-join.
 func (m *Manager) driveRelease(ctx context.Context, envID string, op store.Operation, force bool, joinProvision ...bool) error {
-	unlock := m.lockDrive(envID)
+	unlock, err := m.lockDrive(ctx, envID)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	return m.driveReleaseInner(ctx, envID, op, force, joinProvision...)
 }
@@ -171,13 +174,14 @@ func (m *Manager) driveReleaseInner(ctx context.Context, envID string, op store.
 		return m.completeRelease(e, op, adapter.Destroy, store.PresenceAbsent)
 	}
 
-	// 3. Disposition: warm reset when the profile reuses and the
-	// instance can reset; disconnect for attached; destroy otherwise.
+	// 3. Disposition: warm reset when the profile reuses (within its warm cap),
+	// the env was not still acquiring when release began, and the instance can
+	// reset; disconnect for attached; destroy otherwise.
 	disp := adapter.Destroy
 	if hasAd && m.relationshipOf(ad) == adapter.Attached {
 		disp = adapter.Disconnect
 	}
-	if !force && disp == adapter.Destroy && e.Phase != envspec.StateAcquiring && m.profileReuses(e.Profile) {
+	if !force && disp == adapter.Destroy && op.Disposition != string(adapter.Destroy) && m.canReturnToWarmPool(e.Profile) {
 		if rs, ok := inst.(adapter.Resetter); ok {
 			op.Phase = "reset"
 			_ = m.store.UpdateOperation(op, m.now())
@@ -294,6 +298,35 @@ func (m *Manager) instanceFor(ctx context.Context, e store.Env, ad adapter.Adapt
 	return nil
 }
 
+func (m *Manager) canReturnToWarmPool(profile string) bool {
+	m.mu.Lock()
+	ps := m.profiles[profile]
+	var reuse bool
+	var capSize int
+	if ps != nil {
+		reuse = ps.p.Reuse
+		capSize = ps.p.Warm
+	}
+	m.mu.Unlock()
+	if !reuse {
+		return false
+	}
+	if capSize < 1 {
+		capSize = 1
+	}
+	rows, err := m.store.ListLiveEnvs()
+	if err != nil {
+		return false
+	}
+	have := 0
+	for _, row := range rows {
+		if row.Warm && row.Profile == profile && (row.Phase == envspec.StatePresent || row.Phase == envspec.StateAcquiring) {
+			have++
+		}
+	}
+	return have < capSize
+}
+
 func (m *Manager) completeRelease(e store.Env, op store.Operation, disp adapter.Disposition, presence store.Presence) error {
 	if fresh, err := m.freshEnv(e.ID); err == nil {
 		e = fresh
@@ -309,6 +342,7 @@ func (m *Manager) completeRelease(e store.Env, op store.Operation, disp adapter.
 		}
 	}
 	m.dropRuntime(e.ID, ErrClosed)
+	m.forgetRedactor(e.ID)
 	return nil
 }
 
@@ -323,6 +357,7 @@ func (m *Manager) returnToPool(e store.Env, op store.Operation, ad adapter.Adapt
 	// Fresh runtime object under the new generation; the old holder's
 	// operations are cancelled and its cred env is gone with it.
 	m.dropRuntime(e.ID, ErrClosed)
+	m.forgetRedactor(e.ID)
 	r := newRuntime(next.ID, next.Generation, inst, ad)
 	r.lastObs = obs
 	m.putRuntime(r)
@@ -393,6 +428,15 @@ func (m *Manager) Reset(ctx context.Context, h Handle) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := m.lockDrive(ctx, e.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	e, r, err = m.checkHandle(h)
+	if err != nil {
+		return err
+	}
 	rs, ok := r.inst.(adapter.Resetter)
 	if !ok {
 		return fmt.Errorf("%w: reset on %s", adapter.ErrUnsupported, e.Kind)
@@ -402,16 +446,21 @@ func (m *Manager) Reset(ctx context.Context, h Handle) error {
 	if err := rs.Reset(ctx, oc); err != nil {
 		return err
 	}
-	if obs, oerr := r.ad.Observe(ctx, oc, refOf(e)); oerr == nil {
-		r.mu.Lock()
-		r.lastObs = obs
-		r.mu.Unlock()
-		if obs.Presence != adapter.Present {
-			return fmt.Errorf("%w: env not present after reset", ErrEnvironmentLost)
-		}
+	obs, oerr := r.ad.Observe(ctx, oc, refOf(e))
+	if oerr != nil {
+		return fmt.Errorf("%w: observe after reset: %v", ErrBackendDown, oerr)
+	}
+	r.mu.Lock()
+	r.lastObs = obs
+	r.mu.Unlock()
+	if obs.Presence != adapter.Present {
+		return fmt.Errorf("%w: env not present after reset", ErrEnvironmentLost)
 	}
 	m.acts.declareForEnv(e, r)
 	m.acts.wakeUp()
+	if err := m.acts.waitRequired(ctx, e.ID, e.Generation); err != nil {
+		return err
+	}
 	m.emit("env.reset", e.ID, map[string]any{"generation": e.Generation})
 	return nil
 }

@@ -1,6 +1,7 @@
 package xfer
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -42,6 +43,12 @@ func (d dirSource) Entries(ctx context.Context) iter.Seq2[envspec.Entry, error] 
 
 func (d dirSource) Open(ctx context.Context, e envspec.Entry) (io.ReadCloser, error) {
 	full := filepath.Join(d.root, filepath.FromSlash(e.Path))
+	if info, err := os.Lstat(d.root); err == nil && !info.IsDir() {
+		if e.Path != filepath.Base(d.root) {
+			return nil, os.ErrNotExist
+		}
+		full = d.root
+	}
 	if entryIsSymlink(e) {
 		target, err := os.Readlink(full)
 		if err != nil {
@@ -98,25 +105,37 @@ func entryFor(full, rel string, fi fs.FileInfo) envspec.Entry {
 }
 
 type dirSink struct {
-	root string
-	mu   sync.Mutex
+	root         string
+	rootOnce     sync.Once
+	resolvedRoot string
+	rootErr      error
+	mu           sync.RWMutex // write-lock for symlinks, read-lock for regular files
+	dirMu        sync.Mutex   // serialises MkdirAll for regular files
 }
 
 // DirSink writes into a local folder. It is a ConcurrentSink and a
 // DigestSink (present-and-matching files are left alone).
 func DirSink(path string) envspec.Sink { return &dirSink{root: path} }
 
-func (d *dirSink) localPath(p string) (string, error) {
+func (d *dirSink) ensureRoot() (string, error) {
+	d.rootOnce.Do(func() {
+		if err := os.MkdirAll(d.root, 0o755); err != nil {
+			d.rootErr = err
+			return
+		}
+		d.resolvedRoot, d.rootErr = filepath.EvalSymlinks(d.root)
+	})
+	return d.resolvedRoot, d.rootErr
+}
+
+func (d *dirSink) localPath(p string) (full string, resolvedRel string, root string, err error) {
 	local, err := filepath.Localize(p)
 	if err != nil {
-		return "", fmt.Errorf("xfer: path %q escapes sink: %w", p, err)
+		return "", "", "", fmt.Errorf("xfer: path %q escapes sink: %w", p, err)
 	}
-	if err := os.MkdirAll(d.root, 0o755); err != nil {
-		return "", err
-	}
-	root, err := filepath.EvalSymlinks(d.root)
+	root, err = d.ensureRoot()
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
 	target := filepath.Join(root, local)
 	// A symlinked component inside the root must not redirect the
@@ -128,47 +147,82 @@ func (d *dirSink) localPath(p string) (string, error) {
 		if err == nil {
 			rel, err := filepath.Rel(root, resolved)
 			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return "", fmt.Errorf("xfer: path %q escapes sink through a symlink", p)
+				return "", "", "", fmt.Errorf("xfer: path %q escapes sink through a symlink", p)
 			}
 			rest, err := filepath.Rel(probe, target)
 			if err != nil {
-				return "", err
+				return "", "", "", err
 			}
-			return filepath.Join(resolved, rest), nil
+			full = filepath.Join(resolved, rest)
+			fullRel, err := filepath.Rel(root, full)
+			if err != nil || fullRel == "." || fullRel == ".." || strings.HasPrefix(fullRel, ".."+string(filepath.Separator)) {
+				return "", "", "", fmt.Errorf("xfer: path %q escapes sink through a symlink", p)
+			}
+			return full, filepath.ToSlash(fullRel), root, nil
 		}
 		parent := filepath.Dir(probe)
 		if parent == probe {
-			return "", err
+			return "", "", "", err
 		}
 		probe = parent
 	}
 }
 
-func (d *dirSink) Add(path string, mode int64, r io.Reader) error {
-	full, err := d.localPath(path)
-	if err != nil {
-		return err
+// targetStaysInRoot walks targetSlash from linkDir, resolving any existing
+// symlinks along the way, and verifies no step escapes root.
+func targetStaysInRoot(root, linkDir, targetSlash string) bool {
+	cur := linkDir
+	for _, seg := range strings.Split(targetSlash, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			cur = resolved
+		}
+		rel, err := filepath.Rel(root, cur)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
 	}
+	return true
+}
+
+func (d *dirSink) Add(path string, mode int64, r io.Reader) error {
 	e := envspec.Entry{Path: path, Mode: mode}
 	if entryIsSymlink(e) {
 		target, err := io.ReadAll(io.LimitReader(r, 64<<10))
 		if err != nil {
 			return err
 		}
-		if !safeLinkTarget(path, filepath.ToSlash(string(target))) {
+		targetSlash := filepath.ToSlash(string(target))
+		if !safeLinkTarget(path, targetSlash) {
 			return fmt.Errorf("xfer: symlink %q points outside the sink", path)
 		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		full, resolvedRel, root, err := d.localPath(path)
+		if err != nil {
+			return err
+		}
+		if !safeLinkTarget(resolvedRel, targetSlash) || !targetStaysInRoot(root, filepath.Dir(full), targetSlash) {
+			return fmt.Errorf("xfer: symlink %q points outside the sink", path)
+		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			return err
 		}
 		_ = os.Remove(full)
 		return os.Symlink(string(target), full)
 	}
-	d.mu.Lock()
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	full, _, _, err := d.localPath(path)
+	if err != nil {
+		return err
+	}
+	d.dirMu.Lock()
 	err = os.MkdirAll(filepath.Dir(full), 0o755)
-	d.mu.Unlock()
+	d.dirMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -187,7 +241,9 @@ func (d *dirSink) Concurrent() bool { return true }
 func (d *dirSink) Has(digest string) bool { return false } // per-path check below
 
 func (d *dirSink) AddDigest(path string, mode int64, digest string, size int64) error {
-	full, err := d.localPath(path)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	full, _, _, err := d.localPath(path)
 	if err != nil {
 		return err
 	}
@@ -210,4 +266,32 @@ func (d *dirSink) AddDigest(path string, mode int64, digest string, size int64) 
 // SingleFileSource is a one-entry Source (a blob).
 func SingleFileSource(name string, content []byte) envspec.Source {
 	return envspec.MemSource(map[string][]byte{name: content})
+}
+
+type singleFileSource struct {
+	name    string
+	content []byte
+	mode    int64
+}
+
+func (s singleFileSource) Entries(ctx context.Context) iter.Seq2[envspec.Entry, error] {
+	return func(yield func(envspec.Entry, error) bool) {
+		yield(envspec.Entry{Path: s.name, Mode: s.mode, Size: int64(len(s.content))}, nil)
+	}
+}
+
+func (s singleFileSource) Open(ctx context.Context, e envspec.Entry) (io.ReadCloser, error) {
+	if e.Path != s.name {
+		return nil, fmt.Errorf("xfer: no such entry %q", e.Path)
+	}
+	return io.NopCloser(bytes.NewReader(s.content)), nil
+}
+
+// SingleFileSourceMode is a one-entry Source with an explicit POSIX mode
+// (e.g. 0o100400 for read-only credential files).
+func SingleFileSourceMode(name string, content []byte, mode int64) envspec.Source {
+	if mode == 0 {
+		mode = 0o100644
+	}
+	return singleFileSource{name: name, content: content, mode: mode}
 }

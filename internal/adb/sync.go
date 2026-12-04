@@ -12,28 +12,31 @@ import (
 
 // Sync file transfer for single files (bulk trees go over exec:tar).
 
-func syncConn(ctx context.Context, c *Client, serial string) (net.Conn, error) {
+const maxSyncMetaLen = 1 << 20 // 1 MiB cap on sync FAIL messages and DENT names
+
+func syncConn(ctx context.Context, c *Client, serial string) (net.Conn, func() bool, error) {
 	conn, err := c.transport(ctx, serial)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := request(conn, "sync:"); err != nil {
+	stopHandshake := bindConn(ctx, conn, c.opTimeout())
+	err = request(conn, "sync:")
+	stopHandshake()
+	if err != nil {
 		conn.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return conn, nil
+	clearHandshakeDeadline(ctx, conn)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	return conn, stop, nil
 }
 
 func writeSyncReq(conn net.Conn, id string, arg string) error {
-	if _, err := io.WriteString(conn, id); err != nil {
-		return err
-	}
-	var lenBuf [4]byte
-	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(arg)))
-	if _, err := conn.Write(lenBuf[:]); err != nil {
-		return err
-	}
-	_, err := io.WriteString(conn, arg)
+	buf := make([]byte, 8+len(arg))
+	copy(buf[0:4], id)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(arg)))
+	copy(buf[8:], arg)
+	_, err := conn.Write(buf)
 	return err
 }
 
@@ -45,30 +48,37 @@ func readSyncStatus(conn net.Conn) (string, error) {
 	return string(id[:]), nil
 }
 
+func readSyncFailMsg(conn net.Conn, n uint32) string {
+	if n > maxSyncMetaLen {
+		_, _ = io.CopyN(io.Discard, conn, int64(n))
+		return fmt.Sprintf("message too large (%d bytes)", n)
+	}
+	msg := make([]byte, n)
+	_, _ = io.ReadFull(conn, msg)
+	return strings.TrimSpace(string(msg))
+}
+
 // SyncSend writes one file to the device with the given mode.
 func (c *Client) SyncSend(ctx context.Context, serial, remotePath string, mode uint32, r io.Reader) error {
-	conn, err := syncConn(ctx, c, serial)
+	conn, stop, err := syncConn(ctx, c, serial)
 	if err != nil {
 		return err
 	}
+	defer stop()
 	defer conn.Close()
 	// SEND arg is "path,mode".
 	if err := writeSyncReq(conn, "SEND", fmt.Sprintf("%s,%d", remotePath, mode)); err != nil {
 		return err
 	}
-	buf := make([]byte, 64<<10)
+	// Single contiguous buffer [DATA (4) | len (4) | payload (<= 64 KiB)]
+	// avoids 3 TCP writes per chunk and loopback delayed-ACK stalls.
+	buf := make([]byte, 8+(64<<10))
+	copy(buf[0:4], "DATA")
 	for {
-		n, rerr := r.Read(buf)
+		n, rerr := r.Read(buf[8:])
 		if n > 0 {
-			if _, err := io.WriteString(conn, "DATA"); err != nil {
-				return err
-			}
-			var lb [4]byte
-			binary.LittleEndian.PutUint32(lb[:], uint32(n))
-			if _, err := conn.Write(lb[:]); err != nil {
-				return err
-			}
-			if _, err := conn.Write(buf[:n]); err != nil {
+			binary.LittleEndian.PutUint32(buf[4:8], uint32(n))
+			if _, err := conn.Write(buf[:8+n]); err != nil {
 				return err
 			}
 		}
@@ -79,13 +89,11 @@ func (c *Client) SyncSend(ctx context.Context, serial, remotePath string, mode u
 			return rerr
 		}
 	}
-	// DONE + mtime.
-	if _, err := io.WriteString(conn, "DONE"); err != nil {
-		return err
-	}
-	var tb [4]byte
-	binary.LittleEndian.PutUint32(tb[:], uint32(time.Now().Unix()))
-	if _, err := conn.Write(tb[:]); err != nil {
+	// DONE + mtime in one write.
+	var done [8]byte
+	copy(done[0:4], "DONE")
+	binary.LittleEndian.PutUint32(done[4:8], uint32(time.Now().Unix()))
+	if _, err := conn.Write(done[:]); err != nil {
 		return err
 	}
 	status, err := readSyncStatus(conn)
@@ -102,9 +110,7 @@ func (c *Client) SyncSend(ctx context.Context, serial, remotePath string, mode u
 		if _, err := io.ReadFull(conn, lb[:]); err != nil {
 			return err
 		}
-		msg := make([]byte, binary.LittleEndian.Uint32(lb[:]))
-		_, _ = io.ReadFull(conn, msg)
-		return fmt.Errorf("adb sync send %s: %s", remotePath, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("adb sync send %s: %s", remotePath, readSyncFailMsg(conn, binary.LittleEndian.Uint32(lb[:])))
 	default:
 		return fmt.Errorf("adb sync send: status %q", status)
 	}
@@ -112,10 +118,11 @@ func (c *Client) SyncSend(ctx context.Context, serial, remotePath string, mode u
 
 // SyncRecv reads one file from the device into w.
 func (c *Client) SyncRecv(ctx context.Context, serial, remotePath string, w io.Writer) (int64, error) {
-	conn, err := syncConn(ctx, c, serial)
+	conn, stop, err := syncConn(ctx, c, serial)
 	if err != nil {
 		return 0, err
 	}
+	defer stop()
 	defer conn.Close()
 	if err := writeSyncReq(conn, "RECV", remotePath); err != nil {
 		return 0, err
@@ -141,9 +148,7 @@ func (c *Client) SyncRecv(ctx context.Context, serial, remotePath string, w io.W
 		case "DONE":
 			return total, nil
 		case "FAIL":
-			msg := make([]byte, n)
-			_, _ = io.ReadFull(conn, msg)
-			return total, fmt.Errorf("adb sync recv %s: %s", remotePath, strings.TrimSpace(string(msg)))
+			return total, fmt.Errorf("adb sync recv %s: %s", remotePath, readSyncFailMsg(conn, n))
 		default:
 			return total, fmt.Errorf("adb sync recv: status %q", status)
 		}
@@ -160,10 +165,11 @@ type DirEntry struct {
 
 // SyncList lists a device directory.
 func (c *Client) SyncList(ctx context.Context, serial, remoteDir string) ([]DirEntry, error) {
-	conn, err := syncConn(ctx, c, serial)
+	conn, stop, err := syncConn(ctx, c, serial)
 	if err != nil {
 		return nil, err
 	}
+	defer stop()
 	defer conn.Close()
 	if err := writeSyncReq(conn, "LIST", remoteDir); err != nil {
 		return nil, err
@@ -181,10 +187,10 @@ func (c *Client) SyncList(ctx context.Context, serial, remoteDir string) ([]DirE
 		}
 		if status == "FAIL" {
 			var lb [4]byte
-			_, _ = io.ReadFull(conn, lb[:])
-			msg := make([]byte, binary.LittleEndian.Uint32(lb[:]))
-			_, _ = io.ReadFull(conn, msg)
-			return nil, fmt.Errorf("adb sync list %s: %s", remoteDir, msg)
+			if _, err := io.ReadFull(conn, lb[:]); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("adb sync list %s: %s", remoteDir, readSyncFailMsg(conn, binary.LittleEndian.Uint32(lb[:])))
 		}
 		if status != "DENT" {
 			return nil, fmt.Errorf("adb sync list: status %q", status)
@@ -194,6 +200,9 @@ func (c *Client) SyncList(ctx context.Context, serial, remoteDir string) ([]DirE
 			return nil, err
 		}
 		nameLen := binary.LittleEndian.Uint32(fields[12:16])
+		if nameLen > maxSyncMetaLen {
+			return nil, fmt.Errorf("adb sync list %s: entry name too large (%d bytes)", remoteDir, nameLen)
+		}
 		name := make([]byte, nameLen)
 		if _, err := io.ReadFull(conn, name); err != nil {
 			return nil, err

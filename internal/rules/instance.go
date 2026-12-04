@@ -2,6 +2,7 @@ package rules
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -15,15 +16,24 @@ import (
 	"github.com/craggy-io/environment-services/internal/signalcore"
 )
 
-const mailboxCap = 4096
+const (
+	mailboxCap        = 4096
+	maxTrigDedupeKeys = 4096
+)
+
+type trigDedupeEntry struct {
+	at  time.Time
+	dur time.Duration
+}
 
 type instance struct {
-	engine  *Engine
-	id      InstanceID
-	decl    *ruleDecl
-	codeRef string
-	params  map[string]any
-	cs      *compileState
+	engine       *Engine
+	id           InstanceID
+	decl         *ruleDecl
+	codeRef      string
+	params       map[string]any
+	paramsDigest string
+	cs           *compileState
 
 	state    *starlark.Dict // `state` built-in, capped
 	nowFn    func() time.Time
@@ -32,6 +42,7 @@ type instance struct {
 	mail     chan func()
 	done     chan struct{}
 	doneOnce sync.Once
+	curDepth int // derivation depth of the event currently executing on the mailbox goroutine
 
 	events   atomic.Uint64
 	emits    atomic.Uint64
@@ -43,20 +54,26 @@ type instance struct {
 	loadedAt    time.Time
 	lastTrigger time.Time
 	faultTimes  []time.Time
-	trigDedupe  map[string]time.Time
+	trigDedupe  map[string]trigDedupeEntry
 }
 
 func newInstance(e *Engine, decl *ruleDecl, codeRef string, params map[string]any, nowFn func() time.Time) *instance {
+	var digest string
+	if len(params) > 0 {
+		if b, err := json.Marshal(params); err == nil {
+			digest = signalcore.ParamsDigest(b)
+		}
+	}
 	return &instance{
 		engine: e, id: InstanceID(envspec.NewID("rinst_")), decl: decl, codeRef: codeRef,
-		params: params, state: starlark.NewDict(64), nowFn: nowFn,
+		params: params, paramsDigest: digest, state: starlark.NewDict(64), nowFn: nowFn,
 		mail: make(chan func(), mailboxCap), done: make(chan struct{}),
-		status: "active", loadedAt: nowFn(), trigDedupe: map[string]time.Time{},
+		status: "active", loadedAt: nowFn(), trigDedupe: map[string]trigDedupeEntry{},
 	}
 }
 
 func (in *instance) key() string {
-	return fmt.Sprintf("%s@%d", in.decl.Name, in.decl.Version)
+	return fmt.Sprintf("%s@%d:%s", in.decl.Name, in.decl.Version, in.paramsDigest)
 }
 
 func (in *instance) info() InstanceInfo {
@@ -240,15 +257,19 @@ func (in *instance) fault(where string, err error) {
 	}
 	in.mu.Unlock()
 	if disable {
-		in.engine.event("rule.faulted", map[string]any{
-			"rule": in.decl.Name, "version": in.decl.Version, "instance": string(in.id),
-			"code_ref": in.codeRef, "where": where, "error": err.Error(),
-		})
-		go in.stop()
+		if in.cs == nil || in.cs.recorder == nil {
+			in.engine.event("rule.faulted", map[string]any{
+				"rule": in.decl.Name, "version": in.decl.Version, "instance": string(in.id),
+				"code_ref": in.codeRef, "where": where, "error": err.Error(),
+			})
+			go in.stop()
+		}
 	}
 }
 
 func (in *instance) callEvent(s subSpec, ev envspec.SignalEvent) {
+	in.curDepth = ev.Depth
+	defer func() { in.curDepth = 0 }()
 	in.call("on:"+s.stream, s.fn, starlark.Tuple{eventToStarlark(ev)})
 }
 
@@ -288,7 +309,45 @@ func (e *eventValue) Attr(name string) (starlark.Value, error) {
 func (e *eventValue) AttrNames() []string { return []string{"stream", "source", "time", "seq", "data"} }
 
 // dataValue exposes event fields as attributes (ev.data.bytes) and items.
-type dataValue struct{ ev envspec.SignalEvent }
+// It caches a lazily converted map[string]any for the event so reading N
+// fields in Starlark does not repeatedly convert the payload.
+type dataValue struct {
+	ev     envspec.SignalEvent
+	loaded bool
+	data   map[string]any
+}
+
+func (d *dataValue) field(name string) (any, bool) {
+	if !d.loaded {
+		d.loaded = true
+		switch m := d.ev.Data.(type) {
+		case map[string]any:
+			d.data = m
+		case nil, []byte, string:
+		default:
+			if b, err := json.Marshal(m); err == nil {
+				var mm map[string]any
+				if json.Unmarshal(b, &mm) == nil {
+					d.data = mm
+				}
+			}
+		}
+	}
+	if d.data != nil {
+		if v, ok := d.data[name]; ok {
+			return v, true
+		}
+	}
+	switch name {
+	case "stream":
+		return d.ev.Stream, true
+	case "source":
+		return d.ev.Source, true
+	case "collector":
+		return d.ev.Collector, true
+	}
+	return nil, false
+}
 
 func (d *dataValue) String() string        { return "data" }
 func (d *dataValue) Type() string          { return "data" }
@@ -296,7 +355,7 @@ func (d *dataValue) Freeze()               {}
 func (d *dataValue) Truth() starlark.Bool  { return starlark.True }
 func (d *dataValue) Hash() (uint32, error) { return 0, fmt.Errorf("data is not hashable") }
 func (d *dataValue) Attr(name string) (starlark.Value, error) {
-	v, ok := signalcore.DataField(d.ev, name)
+	v, ok := d.field(name)
 	if !ok {
 		return starlark.None, nil
 	}
@@ -308,7 +367,7 @@ func (d *dataValue) Get(k starlark.Value) (starlark.Value, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
-	v, ok := signalcore.DataField(d.ev, string(ks))
+	v, ok := d.field(string(ks))
 	if !ok {
 		return starlark.None, false, nil
 	}

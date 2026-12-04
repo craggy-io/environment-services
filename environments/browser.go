@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/craggy-io/environment-services/envspec"
 )
@@ -171,7 +172,7 @@ func (b *Browser) action(ctx context.Context, tool string, args map[string]any, 
 	}
 	truncated := len(output) > maxBrowserOutput
 	if truncated {
-		output = output[:maxBrowserOutput]
+		output = bounded(output, maxBrowserOutput)
 	}
 	return BrowserResult{Text: output, Truncated: truncated, Service: b.lease.ServiceInfo(), Environment: b.lease.ID(), Backend: b.backend}, nil
 }
@@ -189,10 +190,13 @@ func (b *Browser) cliCall(ctx context.Context, command ...string) (string, error
 }
 
 func bounded(s string, limit int) string {
-	if len(s) > limit {
-		return s[:limit]
+	if len(s) <= limit {
+		return s
 	}
-	return s
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
 }
 
 func (b *Browser) mcpURL() (string, error) {
@@ -222,9 +226,11 @@ func (b *Browser) mcpRequest(ctx context.Context, method string, params any, id 
 		return "", err
 	}
 	payload := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
+	var reqID int
 	if id {
 		b.mcpID++
-		payload["id"] = b.mcpID
+		reqID = b.mcpID
+		payload["id"] = reqID
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -264,12 +270,11 @@ func (b *Browser) mcpRequest(ctx context.Context, method string, params any, id 
 		return "", nil
 	}
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		for line := range strings.SplitSeq(string(data), "\n") {
-			if strings.HasPrefix(line, "data:") {
-				data = []byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-				break
-			}
+		extracted, err := extractSSEResponse(data, reqID)
+		if err != nil {
+			return "", err
 		}
+		data = extracted
 	}
 	var reply struct {
 		Result struct {
@@ -300,6 +305,57 @@ func (b *Browser) mcpRequest(ctx context.Context, method string, params any, id 
 		return "", fmt.Errorf("browser tool failed: %s", bounded(out, 2048))
 	}
 	return out, nil
+}
+
+func extractSSEResponse(raw []byte, reqID int) ([]byte, error) {
+	var eventLines []string
+	var candidate []byte
+	checkEvent := func() ([]byte, bool) {
+		if len(eventLines) == 0 {
+			return nil, false
+		}
+		payload := []byte(strings.Join(eventLines, "\n"))
+		eventLines = eventLines[:0]
+		var env struct {
+			ID     json.RawMessage `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(payload, &env) != nil {
+			return nil, false
+		}
+		if len(env.ID) == 0 && len(env.Result) == 0 && len(env.Error) == 0 {
+			return nil, false
+		}
+		if len(env.ID) > 0 {
+			var gotID int
+			if json.Unmarshal(env.ID, &gotID) == nil && gotID == reqID {
+				return payload, true
+			}
+		}
+		if len(env.Result) > 0 || len(env.Error) > 0 {
+			candidate = payload
+		}
+		return nil, false
+	}
+	for line := range strings.SplitSeq(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if line == "" {
+			if matched, ok := checkEvent(); ok {
+				return matched, nil
+			}
+			continue
+		}
+		if after, ok := strings.CutPrefix(line, "data:"); ok {
+			eventLines = append(eventLines, strings.TrimSpace(after))
+		}
+	}
+	if matched, ok := checkEvent(); ok {
+		return matched, nil
+	}
+	if candidate != nil {
+		return candidate, nil
+	}
+	return nil, fmt.Errorf("MCP SSE stream contained no JSON-RPC response for id %d", reqID)
 }
 
 // Screenshot saves the captured PNG in the service environment and returns
@@ -346,6 +402,11 @@ func (b *Browser) Close(ctx context.Context) error {
 		return nil
 	}
 	b.closed = true
+	if ctx == nil || ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+	}
 	info := b.lease.ServiceInfo()
 	err := b.lease.Release(ctx)
 	if stopErr := b.provider.StopService(ctx, info.ID, info.Generation); err == nil {

@@ -5,43 +5,76 @@ package hostenv
 import (
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/process"
 )
 
-// On Unix the "job" is a process group (cgroup limits are deployment
-// concerns; lifecycle parity is what the driver needs).
+// On Unix the "job" tracks the process groups started by this environment.
 type job struct {
-	name string
-	pgid int
+	name  string
+	mu    sync.Mutex
+	pgids map[int]struct{}
 }
 
 func createJob(name string, memMB int64, maxProcs uint32) (*job, error) {
-	return &job{name: name}, nil
+	return &job{name: name, pgids: map[int]struct{}{}}, nil
 }
 
-func openJob(name string) (*job, error) { return &job{name: name}, nil }
+func openJob(name string) (*job, error) {
+	return &job{name: name, pgids: map[int]struct{}{}}, nil
+}
 
 func (j *job) assign(cmd *exec.Cmd) error {
-	if j.pgid == 0 && cmd.Process != nil {
-		j.pgid = cmd.Process.Pid
+	if cmd.Process != nil {
+		j.mu.Lock()
+		if j.pgids == nil {
+			j.pgids = map[int]struct{}{}
+		}
+		j.pgids[cmd.Process.Pid] = struct{}{}
+		j.mu.Unlock()
 	}
 	return nil
 }
 
 func (j *job) adopt(pid int) {
-	if j.pgid == 0 {
-		j.pgid = pid
+	if pid <= 0 {
+		return
 	}
+	j.mu.Lock()
+	if j.pgids == nil {
+		j.pgids = map[int]struct{}{}
+	}
+	j.pgids[pid] = struct{}{}
+	j.mu.Unlock()
+}
+
+func (j *job) untrack(pid int) {
+	j.mu.Lock()
+	delete(j.pgids, pid)
+	j.mu.Unlock()
 }
 
 func (j *job) terminate() error {
-	if j.pgid > 0 {
-		return syscall.Kill(-j.pgid, syscall.SIGKILL)
+	j.mu.Lock()
+	pgids := make([]int, 0, len(j.pgids))
+	for pgid := range j.pgids {
+		pgids = append(pgids, pgid)
 	}
-	return nil
+	j.pgids = map[int]struct{}{}
+	j.mu.Unlock()
+
+	var firstErr error
+	for _, pgid := range pgids {
+		if pgid > 0 {
+			if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && err != syscall.ESRCH && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 func (j *job) close() {}
@@ -61,6 +94,9 @@ func processCreationTime(pid int) (time.Time, bool) {
 }
 
 func killProcess(pid int) error {
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil || err == syscall.ESRCH {
+		return nil
+	}
 	p, err := os.FindProcess(pid)
 	if err != nil {
 		return err

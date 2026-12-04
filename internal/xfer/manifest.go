@@ -3,6 +3,7 @@ package xfer
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/craggy-io/environment-services/envspec"
@@ -15,6 +16,11 @@ const DeleteListName = ".craggy-delete"
 // LocalManifest builds a manifest of a local directory, hashing in place.
 // It backs host environments and fs.changes.
 func LocalManifest(root string) ([]envspec.Entry, error) {
+	info, err := os.Lstat(root)
+	if err != nil {
+		return nil, err
+	}
+	singleFile := !info.IsDir()
 	var entries []envspec.Entry
 	if err := walkTree(root, func(e envspec.Entry) { entries = append(entries, e) }); err != nil {
 		return nil, err
@@ -26,7 +32,7 @@ func LocalManifest(root string) ([]envspec.Entry, error) {
 			continue
 		}
 		full := filepath.Join(root, filepath.FromSlash(e.Path))
-		if e.Path == filepath.Base(root) && len(entries) == 1 {
+		if singleFile {
 			full = root
 		}
 		if entryIsSymlink(e) {
@@ -50,5 +56,6 @@ func LocalManifest(root string) ([]envspec.Entry, error) {
 		e.Digest, e.Size = d, n
 		out = append(out, e)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }

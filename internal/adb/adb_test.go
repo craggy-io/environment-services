@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/craggy-io/environment-services/internal/adb"
 )
@@ -292,5 +294,85 @@ func TestQuote(t *testing.T) {
 	}
 	if adb.Quote([]string{"ls", "/data/local"}) != "ls /data/local" {
 		t.Fatalf("simple quote changed safe args")
+	}
+}
+
+func TestShellUnexpectedEOFReturnsError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = readReq(c)
+		io.WriteString(c, "OKAY")
+		_, _ = readReq(c)
+		io.WriteString(c, "OKAY")
+		writeFrame(c, 1, []byte("partial"))
+		// Close without sending frameExit (id=3) to simulate adbd crash/disconnect.
+	}()
+	client := &adb.Client{Addr: ln.Addr().String(), Timeout: 2 * time.Second}
+	out, _, err := client.Run(context.Background(), "emulator-5554", "echo hi")
+	if err == nil {
+		t.Fatalf("expected error on EOF without exit frame, got out=%q err=nil", out)
+	}
+}
+
+func TestDevicesHonorsContextCancellationOnStall(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		<-release // accept and stall without answering
+	}()
+	client := &adb.Client{Addr: ln.Addr().String(), Timeout: 10 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = client.Devices(ctx)
+	if err == nil {
+		t.Fatal("expected timeout error on stalled server")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Devices ignored context deadline, took %s", elapsed)
+	}
+}
+
+func TestEmuFallbackDetectsKO(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = readReq(c)
+		io.WriteString(c, "OKAY")
+		_, _ = readReq(c)
+		io.WriteString(c, "OKAYKO: snapshot disabled in read-only mode\r\n")
+	}()
+	client := &adb.Client{Addr: ln.Addr().String(), Timeout: 2 * time.Second}
+	_, err = client.Emu(context.Background(), "device-serial", "avd snapshot load clean")
+	var ko *adb.KOError
+	if !errors.As(err, &ko) {
+		t.Fatalf("expected *adb.KOError, got %v", err)
 	}
 }

@@ -114,12 +114,16 @@ type Engine struct {
 	hub *signalcore.Hub
 	rec *signalcore.Recorder
 
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	sink       TriggerSink
 	lookups    Lookups
 	stepBudget uint64
 	wallBudget time.Duration
 
 	mu        sync.Mutex
+	closed    bool
 	instances map[string]*instance
 	triggers  []Trigger // recent, for rules.triggers.wait/status
 }
@@ -129,12 +133,35 @@ type InstanceID string
 
 // NewEngine builds an engine.
 func NewEngine(h *signalcore.Hub, r *signalcore.Recorder, opts ...EngineOption) *Engine {
-	e := &Engine{hub: h, rec: r, instances: map[string]*instance{},
+	ctx, cancel := context.WithCancel(context.Background())
+	e := &Engine{hub: h, rec: r, ctx: ctx, cancel: cancel, instances: map[string]*instance{},
 		stepBudget: DefaultStepBudget, wallBudget: DefaultWallBudget}
 	for _, o := range opts {
 		o(e)
 	}
 	return e
+}
+
+// Close stops all running rule instances and cancels the engine context.
+// Idempotent.
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.closed = true
+	insts := make([]*instance, 0, len(e.instances))
+	for _, in := range e.instances {
+		insts = append(insts, in)
+	}
+	e.instances = map[string]*instance{}
+	e.mu.Unlock()
+
+	e.cancel()
+	for _, in := range insts {
+		in.stop()
+	}
 }
 
 // InstanceInfo is the List view of one rule instance.
@@ -156,9 +183,17 @@ type InstanceInfo struct {
 // Load parses, checks and activates a rule. A failed load leaves any
 // running instance of the same rule untouched (hot reload): the swap
 // happens only after subscriptions resolve. A new version starts fresh.
+// ctx bounds compilation/startup; the activated rule lives until Unload
+// or Engine.Close.
 func (e *Engine) Load(ctx context.Context, src []byte, codeRef string, params map[string]any) (InstanceID, error) {
-	decl, globals, err := e.compile(src, params, time.Now)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	decl, globals, err := e.compile(ctx, src, params, time.Now)
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	inst := newInstance(e, decl, codeRef, params, time.Now)
@@ -166,11 +201,22 @@ func (e *Engine) Load(ctx context.Context, src []byte, codeRef string, params ma
 	if err := inst.bind(globals); err != nil {
 		return "", err
 	}
-	if err := inst.start(ctx); err != nil {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return "", fmt.Errorf("rules: engine closed")
+	}
+	e.mu.Unlock()
+	if err := inst.start(e.ctx); err != nil {
 		inst.stop()
 		return "", err
 	}
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		inst.stop()
+		return "", fmt.Errorf("rules: engine closed")
+	}
 	old, hasOld := e.instances[inst.key()]
 	e.instances[inst.key()] = inst
 	e.mu.Unlock()
@@ -322,7 +368,7 @@ type timerSpec struct {
 // and timers. Callbacks are not invoked during compilation. The module
 // globals are left unfrozen: callbacks close over them, so top-level
 // bindings and the `state` dict stay mutable across events.
-func (e *Engine) compile(src []byte, params map[string]any, nowFn func() time.Time) (*ruleDecl, *compileState, error) {
+func (e *Engine) compile(ctx context.Context, src []byte, params map[string]any, nowFn func() time.Time) (*ruleDecl, *compileState, error) {
 	// Advisory static pass. check.Analyze always predeclares `input`,
 	// which rules do not provide, so its diagnostics do not gate the
 	// load — dialect.Compile below is authoritative. The one hard
@@ -342,7 +388,7 @@ func (e *Engine) compile(src []byte, params map[string]any, nowFn func() time.Ti
 	thread.Load = func(*starlark.Thread, string) (starlark.StringDict, error) {
 		return nil, modules.ErrNoSource
 	}
-	_, err = script.Run(context.Background(), script.Limits{Timeout: 5 * time.Second}, thread,
+	_, err = script.Run(ctx, script.Limits{Timeout: 5 * time.Second}, thread,
 		func() (starlark.Value, error) {
 			// Init only — never Freeze the globals (see package doc).
 			globals, err := prog.Init(thread, predeclared)
@@ -350,7 +396,7 @@ func (e *Engine) compile(src []byte, params map[string]any, nowFn func() time.Ti
 			return nil, err
 		})
 	if err != nil {
-		return nil, nil, fmt.Errorf("rules: load: %w", script.Failure(context.Background(), "rule.star", err, false, thread.ExecutionSteps()))
+		return nil, nil, fmt.Errorf("rules: load: %w", script.Failure(ctx, "rule.star", err, false, thread.ExecutionSteps()))
 	}
 	if cs.err != nil {
 		return nil, nil, cs.err

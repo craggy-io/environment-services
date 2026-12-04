@@ -239,11 +239,23 @@ func parseNewc(data []byte) ([]cpioEntry, error) {
 			// stopping is load-bearing — later archives carry files
 			// like the first-stage fstab.
 			pos = dataStart + fileSize
-			next := bytes.Index(data[pos:], []byte("07070"))
-			if next < 0 {
-				break
+			// Skip NUL padding between concatenated cpio fragments before
+			// matching the next newc/crc header magic.
+			for pos < len(data) && data[pos] == 0 {
+				pos++
 			}
-			pos += next
+			if pos+6 > len(data) || (string(data[pos:pos+6]) != "070701" && string(data[pos:pos+6]) != "070702") {
+				next1 := bytes.Index(data[pos:], []byte("070701"))
+				next2 := bytes.Index(data[pos:], []byte("070702"))
+				next := next1
+				if next < 0 || (next2 >= 0 && next2 < next) {
+					next = next2
+				}
+				if next < 0 {
+					break
+				}
+				pos += next
+			}
 			continue
 		}
 		out = append(out, cpioEntry{
@@ -285,12 +297,18 @@ func writeNewc(entries []cpioEntry) []byte {
 			buf.WriteByte(0)
 		}
 	}
-	ino := uint32(1)
+	var maxIno uint32
+	for _, e := range entries {
+		if e.ino > maxIno {
+			maxIno = e.ino
+		}
+	}
+	nextIno := maxIno + 1
 	for _, e := range entries {
 		if e.ino == 0 {
-			e.ino = ino
+			e.ino = nextIno
+			nextIno++
 		}
-		ino++
 		write(e)
 	}
 	write(cpioEntry{name: "TRAILER!!!", ino: 0})
@@ -307,14 +325,17 @@ func writeNewc(entries []cpioEntry) []byte {
 // config), Magisk leaves the stock fstab semantics intact.
 func patchRamdiskCPIO(entries []cpioEntry, assets map[string][]byte, magiskXZ, initLDXZ, origInitXZ []byte) []cpioEntry {
 	set := func(name string, mode uint32, data []byte) {
+		replaced := false
 		for i := range entries {
 			if entries[i].name == name {
 				entries[i].mode = mode
 				entries[i].data = data
-				return
+				replaced = true
 			}
 		}
-		entries = append(entries, cpioEntry{name: name, mode: mode, data: data})
+		if !replaced {
+			entries = append(entries, cpioEntry{name: name, mode: mode, data: data})
+		}
 	}
 	set("init", 0o100750, assets["magiskinit"])
 	set("overlay.d", 0o040750, nil)

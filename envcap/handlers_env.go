@@ -3,11 +3,13 @@ package envcap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/craggy-io/environment-services/envspec"
 )
@@ -146,7 +148,7 @@ func (s *set) handleStatus(ctx context.Context, call *call) (any, error) {
 	}
 	out := map[string]any{"envs": envs}
 
-	var cols []map[string]any
+	cols := []map[string]any{}
 	for _, rc := range s.deps.Manager.RunningCollectors() {
 		if !seen[rc.Source] {
 			continue
@@ -154,7 +156,7 @@ func (s *set) handleStatus(ctx context.Context, call *call) (any, error) {
 		cols = append(cols, map[string]any{"collector": rc.ID, "name": rc.Name, "env": rc.Source, "streams": rc.Streams})
 	}
 	out["collectors"] = cols
-	var pins []map[string]any
+	pins := []map[string]any{}
 	for id := range seen {
 		for _, p := range s.deps.Manager.Pins(id) {
 			pins = append(pins, pinView(p, s.deps.Manager.StreamState(p.Stream, p.Env, p.Params)))
@@ -163,7 +165,7 @@ func (s *set) handleStatus(ctx context.Context, call *call) (any, error) {
 	out["pins"] = pins
 
 	myRules, myRuleNames := s.ownedRules(owner)
-	var rs []map[string]any
+	rs := []map[string]any{}
 	for _, ri := range s.deps.Manager.ListRules() {
 		if !myRules[ri.Instance] {
 			continue
@@ -217,13 +219,18 @@ func (s *set) handleProfilesList(ctx context.Context, call *call) (any, error) {
 	return map[string]any{"profiles": out}, nil
 }
 
-// notReadyText says what a not-ready profile lacks and that nothing
-// but a provision is needed: the first env.provision builds its base.
+// notReadyText says what a not-ready profile lacks, appending guidance
+// only when the profile can actually be built/prepared by env.provision.
 func notReadyText(why string) string {
-	if strings.Contains(why, "still preparing") || strings.Contains(why, "preparing") {
+	low := strings.ToLower(why)
+	if strings.Contains(low, "still preparing") || strings.Contains(low, "preparing") {
 		return why + "; env.provision waits for it"
 	}
-	return why + "; the next env.provision of this profile builds it first, which takes minutes"
+	if strings.Contains(low, "not built") || strings.Contains(low, "not pulled") ||
+		strings.Contains(low, "not prepared") || strings.Contains(low, "not created") {
+		return why + "; the next env.provision of this profile builds it first, which takes minutes"
+	}
+	return why
 }
 
 type provisionIn struct {
@@ -432,6 +439,9 @@ func (s *set) handleGet(ctx context.Context, call *call) (any, error) {
 }
 
 func (s *set) handleRelease(ctx context.Context, call *call) (any, error) {
+	if err := requireManager(s); err != nil {
+		return nil, err
+	}
 	var in envIDIn
 	if err := decode(call, &in); err != nil {
 		return nil, err
@@ -509,32 +519,49 @@ func (s *set) handleExec(ctx context.Context, call *call) (any, error) {
 	}
 	call.Progress(envspec.Progress{Op: "exec", Stage: "running", EnvID: in.Env, Message: "process started"})
 	res, err := s.deps.Manager.ExecEnv(ctx, in.Env, cmd)
-	if err != nil {
+	timedOut := err != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil
+	if err != nil && !timedOut {
 		return nil, err
+	}
+	msg := "process completed"
+	if timedOut {
+		msg = "process timed out"
 	}
 	call.Progress(envspec.Progress{Op: "exec", Stage: "complete", Done: 1, Total: 1, EnvID: in.Env,
 		ProcID: res.ProcID, StdoutBytes: int64(len(res.Stdout)), StderrBytes: int64(len(res.Stderr)),
-		Message: "process completed"})
+		Message: msg})
 	out := map[string]any{
 		"env": in.Env, "proc": res.ProcID, "exit": res.Exit,
 		"stdout": string(tailCapped(res.Stdout)), "stderr": string(tailCapped(res.Stderr)),
 		"stdout_bytes": len(res.Stdout), "stderr_bytes": len(res.Stderr),
 	}
+	if timedOut {
+		out["timed_out"] = true
+	}
 	// Android's am/pm/cmd report many failures on their output while
 	// still exiting 0; surface a structured ok/error there.
 	if info.Kind == envspec.Android {
-		reason, ok := androidExecOutcome(argv, res.Exit, res.Stdout, res.Stderr)
-		out["ok"] = ok
-		if !ok && reason != "" {
-			out["error"] = reason
+		if timedOut {
+			out["ok"] = false
+			out["error"] = "command timed out"
+		} else {
+			reason, ok := androidExecOutcome(argv, res.Exit, res.Stdout, res.Stderr)
+			out["ok"] = ok
+			if !ok && reason != "" {
+				out["error"] = reason
+			}
 		}
 	}
 	if len(res.Stdout) > 64<<10 || len(res.Stderr) > 64<<10 {
 		out["truncated"] = true
 		if s.deps.Artifacts != nil {
 			if refs, aerr := s.storeExecOutput(ctx, in.Env, info.Image, res); aerr == nil {
-				out["stdout_artifact"] = refs["stdout"].ID
-				out["stderr_artifact"] = refs["stderr"].ID
+				if ref, ok := refs["stdout"]; ok && ref.ID != "" {
+					out["stdout_artifact"] = ref.ID
+				}
+				if ref, ok := refs["stderr"]; ok && ref.ID != "" {
+					out["stderr_artifact"] = ref.ID
+				}
 			}
 		}
 	}
@@ -555,28 +582,40 @@ func (s *set) storeExecOutput(ctx context.Context, envID, image string, res Exec
 	op := s.operation(ctx, "env.exec@1", "", envID, nil)
 	return s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 		_ = run.Record(ctx, Evidence{Environment: envID, Image: image, Collector: res.ProcID})
-		if err := run.Stage(ctx, "stdout", func(sink envspec.Sink) error {
-			return sink.Add("stdout.txt", 0o100644, bytes.NewReader(res.Stdout))
-		}); err != nil {
-			return err
+		if len(res.Stdout) > 0 {
+			if err := run.Stage(ctx, "stdout", func(sink envspec.Sink) error {
+				return sink.Add("stdout.txt", 0o100644, bytes.NewReader(res.Stdout))
+			}); err != nil {
+				return err
+			}
+			if err := run.Keep("stdout"); err != nil {
+				return err
+			}
 		}
-		if err := run.Keep("stdout"); err != nil {
-			return err
+		if len(res.Stderr) > 0 {
+			if err := run.Stage(ctx, "stderr", func(sink envspec.Sink) error {
+				return sink.Add("stderr.txt", 0o100644, bytes.NewReader(res.Stderr))
+			}); err != nil {
+				return err
+			}
+			if err := run.Keep("stderr"); err != nil {
+				return err
+			}
 		}
-		if err := run.Stage(ctx, "stderr", func(sink envspec.Sink) error {
-			return sink.Add("stderr.txt", 0o100644, bytes.NewReader(res.Stderr))
-		}); err != nil {
-			return err
-		}
-		return run.Keep("stderr")
+		return nil
 	})
 }
 
 func tailCapped(b []byte) []byte {
-	if len(b) <= 64<<10 {
+	const maxTail = 64 << 10
+	if len(b) <= maxTail {
 		return b
 	}
-	return b[len(b)-(64<<10):]
+	tail := b[len(b)-maxTail:]
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	return tail
 }
 
 type fsListIn struct {
@@ -635,7 +674,7 @@ func (s *set) handleFSList(ctx context.Context, call *call) (any, error) {
 	if len(page) > limit {
 		page = page[:limit]
 	}
-	var items []map[string]any
+	items := []map[string]any{}
 	for _, en := range page {
 		items = append(items, map[string]any{"path": en.Path, "dir": en.IsDir(), "size": en.Size})
 	}
@@ -818,6 +857,9 @@ func (s *set) handleSnapshotList(ctx context.Context, call *call) (any, error) {
 	names, err := s.deps.Manager.Snapshots(ctx, in.Env)
 	if err != nil {
 		return nil, err
+	}
+	if names == nil {
+		names = []string{}
 	}
 	return map[string]any{"env": in.Env, "snapshots": names}, nil
 }

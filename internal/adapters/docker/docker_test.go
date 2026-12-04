@@ -3,6 +3,7 @@ package docker
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
@@ -58,8 +59,11 @@ func TestCreateUsesCraggyIdentitiesAndIsIdempotent(t *testing.T) {
 			t.Errorf("non-craggy identity label created: %s", k)
 		}
 	}
-	if !f.networks[networkNameFor(testEnvID)] {
-		t.Errorf("per-env network %q not created: %v", networkNameFor(testEnvID), f.networks)
+	if f.networks[networkNameFor(testEnvID)] {
+		t.Errorf("NetworkNone should not create a bridge network: %v", f.networks)
+	}
+	if fc.hostCfg == nil || fc.hostCfg.NetworkMode != "none" {
+		t.Errorf("NetworkNone mode = %q, want none", fc.hostCfg.NetworkMode)
 	}
 	if fc.hostCfg == nil || len(fc.hostCfg.CapDrop) != 1 || fc.hostCfg.CapDrop[0] != "ALL" {
 		t.Errorf("cap-drop not set: %+v", fc.hostCfg)
@@ -136,9 +140,14 @@ func TestDisposeRemovesContainerSidecarsAndNetwork(t *testing.T) {
 	a, f := newTestAdapter()
 	ctx := context.Background()
 	op := adapter.OpContext{EnvID: testEnvID}
-	inst, err := a.Create(ctx, op, testSpec(), nil)
+	s := testSpec()
+	s.Network = envspec.NetworkIsolated
+	inst, err := a.Create(ctx, op, s, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !f.networks[networkNameFor(testEnvID)] {
+		t.Fatalf("NetworkIsolated did not create per-env network: %v", f.networks)
 	}
 	// A sidecar for the same env is removed with its target.
 	f.seed(adapter.NameFor(testEnvID)+"-proxy", map[string]string{
@@ -493,4 +502,65 @@ func TestArchiveRoundTripStripsBaseDir(t *testing.T) {
 	if string(sink.Files["sub/a.txt"]) != "alpha" {
 		t.Fatalf("pulled files = %v, want sub/a.txt without base prefix", sink.Files)
 	}
+}
+
+func TestInjectFileRejectsTraversal(t *testing.T) {
+	a, _ := newTestAdapter()
+	ctx := context.Background()
+	op := adapter.OpContext{EnvID: testEnvID}
+	inst, err := a.Create(ctx, op, testSpec(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	di := inst.(*Instance)
+	for _, bad := range []string{"/run/secrets/../etc/passwd", "/run/secrets/../../evil", "/run/secrets/", "../evil", ".."} {
+		if err := di.InjectFile(ctx, bad, []byte("secret")); err == nil {
+			t.Errorf("InjectFile(%q) should fail path traversal check", bad)
+		}
+	}
+	if err := di.InjectFile(ctx, "api_token", []byte("secret")); err != nil {
+		t.Fatalf("InjectFile(api_token) failed: %v", err)
+	}
+}
+
+func TestScanDockerFramesRejectsOversizedFrame(t *testing.T) {
+	hdr := make([]byte, 8)
+	hdr[0] = 1
+	binary.BigEndian.PutUint32(hdr[4:8], maxDockerFrameSize+1)
+	if err := scanDockerFrames(bytes.NewReader(hdr), func(string, string) {}); err == nil {
+		t.Fatal("scanDockerFrames must reject oversized frame")
+	}
+}
+
+func TestEnsureSidecarRetriesAfterFailure(t *testing.T) {
+	a, f := newTestAdapter()
+	f.down = true
+	if err := a.ensureSidecar(context.Background()); err == nil {
+		t.Fatal("expected error while daemon down")
+	}
+	f.down = false
+	if err := a.ensureSidecar(context.Background()); err != nil {
+		t.Fatalf("ensureSidecar did not retry after transient failure: %v", err)
+	}
+	if !a.sidecarBuilt {
+		t.Fatal("sidecarBuilt should be cached after success")
+	}
+}
+
+func TestExecLeavesStdinNilWhenNotAttached(t *testing.T) {
+	a, _ := newTestAdapter()
+	ctx := context.Background()
+	op := adapter.OpContext{EnvID: testEnvID}
+	inst, err := a.Create(ctx, op, testSpec(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := inst.(*Instance).Exec(ctx, op, adapter.ExecCmd{Argv: []string{"echo", "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Stdin != nil {
+		t.Fatal("Exec with nil Stdin must not expose a non-nil Process.Stdin")
+	}
+	_, _ = drainWait(p)
 }

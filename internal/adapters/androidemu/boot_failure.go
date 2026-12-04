@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -66,7 +67,35 @@ func (d *Adapter) retainBootLog(text string) (string, error) {
 	if err = file.Close(); err != nil {
 		return "", err
 	}
+	pruneBootLogs(dir, 20)
 	return path, nil
+}
+
+func pruneBootLogs(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= keep {
+		return
+	}
+	type item struct {
+		name string
+		mod  time.Time
+	}
+	var logs []item
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "boot-") {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			logs = append(logs, item{name: e.Name(), mod: info.ModTime()})
+		}
+	}
+	if len(logs) <= keep {
+		return
+	}
+	sort.Slice(logs, func(i, j int) bool { return logs[i].mod.Before(logs[j].mod) })
+	for _, old := range logs[:len(logs)-keep] {
+		_ = os.Remove(filepath.Join(dir, old.name))
+	}
 }
 
 func (d *Adapter) cleanupFailedBoot(inst *Instance) {

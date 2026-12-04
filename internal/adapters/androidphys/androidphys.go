@@ -14,6 +14,7 @@
 package androidphys
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -183,7 +184,7 @@ func (a *Adapter) Observe(ctx context.Context, op adapter.OpContext, ref adapter
 	}
 	obs.Endpoints = map[string]string{"adb": serial}
 	a.mu.Lock()
-	_, held := a.attached[serial]
+	held := a.attached[serial] == ref.EnvID && ref.EnvID != ""
 	a.mu.Unlock()
 	obs.Attached = held
 	devs, err := a.transport().Devices(ctx)
@@ -203,6 +204,11 @@ func (a *Adapter) Observe(ctx context.Context, op adapter.OpContext, ref adapter
 			obs.Detail = "adb state " + dev.State
 		}
 		return obs, nil
+	}
+	// Device is confirmed absent from adb: release this env's in-process
+	// claim so a transient USB drop never permanently locks out the serial.
+	if held {
+		a.releaseClaim(serial, ref.EnvID)
 	}
 	obs.Presence = adapter.Absent
 	obs.Attached = false
@@ -231,7 +237,7 @@ func (a *Adapter) verifyIdentity(ctx context.Context, serial string) (string, er
 		return "", fmt.Errorf("%w: device %s is not attached to adb", envspec.ErrNotFound, serial)
 	}
 	if state != "device" {
-		return "", fmt.Errorf("%w: device %s is in adb state %q, not \"device\" (authorise USB debugging on the device)", envspec.ErrNotReady, serial, state)
+		return "", fmt.Errorf("%w: device %s is in adb state %q, not \"device\" (%s)", envspec.ErrNotReady, serial, state, adbStateHint(state))
 	}
 	out, code, err := tr.Run(ctx, serial, "getprop ro.serialno")
 	if err != nil || code != 0 {
@@ -241,10 +247,34 @@ func (a *Adapter) verifyIdentity(ctx context.Context, serial string) (string, er
 	if roSerial == "" {
 		return "", fmt.Errorf("android: device %s reports an empty ro.serialno; refusing to attach to an unidentified device", serial)
 	}
-	if !strings.Contains(serial, ":") && roSerial != serial {
+	if !isTransportScopedSerial(serial) && roSerial != serial {
 		return "", fmt.Errorf("%w: adb serial %s but ro.serialno is %s; refusing to attach to the wrong device", envspec.ErrConflict, serial, roSerial)
 	}
 	return roSerial, nil
+}
+
+// isTransportScopedSerial reports serials assigned by the transport layer
+// (TCP host:port, Android 11+ mDNS wireless debugging, or USB bus path)
+// rather than the device's ro.serialno.
+func isTransportScopedSerial(serial string) bool {
+	return strings.Contains(serial, ":") ||
+		strings.Contains(serial, "._adb-tls-") ||
+		strings.HasPrefix(serial, "usb:")
+}
+
+func adbStateHint(state string) string {
+	switch state {
+	case "unauthorized":
+		return "authorise USB debugging on the device"
+	case "offline":
+		return "reconnect USB or run adb reconnect"
+	case "no permissions":
+		return "check USB/udev permissions on the host"
+	case "recovery", "sideload", "bootloader":
+		return "boot the device into Android"
+	default:
+		return "check USB connection and device debugging state"
+	}
 }
 
 func (a *Adapter) withDeviceABI(ctx context.Context, serial string, spec envspec.Spec) (envspec.Spec, error) {
@@ -312,6 +342,10 @@ func (a *Adapter) Attach(ctx context.Context, op adapter.OpContext, s envspec.Sp
 	}
 	_, _, _ = a.transport().Run(ctx, serial, "mkdir -p /data/local/tmp/work")
 	for _, name := range []string{"adb", "root", "frida", "proxy-ca"} {
+		if ctx.Err() != nil {
+			a.releaseClaim(serial, op.EnvID)
+			return nil, ctx.Err()
+		}
 		_ = inst.EnsureComponent(ctx, name) // degraded is recorded, not fatal
 	}
 	return inst, nil
@@ -319,16 +353,16 @@ func (a *Adapter) Attach(ctx context.Context, op adapter.OpContext, s envspec.Sp
 
 // Open re-materialises an attachment from its recorded Ref after a
 // restart. The device still exists independently; Open re-takes the
-// in-process claim without re-verifying identity (Observe and the
-// component probes report the truth from there).
+// in-process claim without failing when the device is currently offline
+// (Observe and the component probes report the truth from there).
 func (a *Adapter) Open(ctx context.Context, op adapter.OpContext, ref adapter.Ref, spec envspec.Spec) (adapter.Instance, error) {
 	if ref.External == "" {
 		return nil, fmt.Errorf("android: no serial recorded for %s", ref.EnvID)
 	}
-	var err error
-	spec, err = a.withDeviceABI(ctx, ref.External, spec)
-	if err != nil {
-		return nil, err
+	// Best-effort ABI probe: an unplugged/offline device must still reopen
+	// so Observe and Release can proceed.
+	if updated, err := a.withDeviceABI(ctx, ref.External, spec); err == nil {
+		spec = updated
 	}
 	if err := a.claim(ref.External, ref.EnvID); err != nil {
 		return nil, err
@@ -446,7 +480,7 @@ func (i *Instance) InjectFile(ctx context.Context, path string, value []byte) er
 	if !strings.HasPrefix(path, "/") {
 		path = "/data/local/tmp/" + path
 	}
-	return i.ad.transport().SyncSend(ctx, i.serial, path, 0o100400, strings.NewReader(string(value)))
+	return i.ad.transport().SyncSend(ctx, i.serial, path, 0o100400, bytes.NewReader(value))
 }
 
 var (

@@ -16,6 +16,9 @@ import (
 // The manager resolves and preflights the collector synchronously
 // and waits for its running ack, so a pin that returns is recording.
 func (s *set) pinStream(ctx context.Context, envID, stream string, params json.RawMessage) (PinRecord, error) {
+	if err := requireManager(s); err != nil {
+		return PinRecord{}, err
+	}
 	_, owner, err := s.envOwned(ctx, envID)
 	if err != nil {
 		return PinRecord{}, err

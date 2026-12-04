@@ -111,6 +111,11 @@ func DefaultProfileFor(k envspec.Kind) string {
 	}
 }
 
+type prepFlight struct {
+	done chan struct{}
+	err  error
+}
+
 type profileState struct {
 	p         envspec.Profile
 	digest    string
@@ -119,6 +124,7 @@ type profileState struct {
 	preparing bool
 	prepErr   string
 	ready     bool
+	prepCall  *prepFlight
 }
 
 // BuildDigest is the content digest (12 hex) of a profile's Dockerfile,
@@ -278,6 +284,12 @@ func mergeSpec(p envspec.Profile, s envspec.Spec) (envspec.Spec, error) {
 		return out, WithHint("unavailable", Invalidf("image %q is outside profile %s's allowlist", out.Image, p.Name),
 			"provision with profile %q and no image override, or an allowed image %v", p.Name, p.AllowImages)
 	}
+	if !(out.Resources.CPUs >= 0) || out.Resources.MemoryMB < 0 || out.Resources.DiskMB < 0 {
+		return out, Invalidf("resources must be non-negative (cpus=%g, memory_mb=%d, disk_mb=%d)", out.Resources.CPUs, out.Resources.MemoryMB, out.Resources.DiskMB)
+	}
+	if out.TTL < 0 {
+		return out, Invalidf("ttl must be non-negative (got %s)", out.TTL)
+	}
 	if out.Resources.CPUs == 0 {
 		out.Resources.CPUs = p.Resources.CPUs
 	}
@@ -396,15 +408,17 @@ func (m *Manager) Profile(name string) (envspec.Profile, bool) {
 func (m *Manager) ProfileStatus(name string) envspec.ProfileStatus {
 	m.mu.Lock()
 	ps, ok := m.profiles[name]
-	m.mu.Unlock()
 	if !ok {
+		m.mu.Unlock()
 		return envspec.ProfileStatus{Ready: false, NotReady: "unknown profile"}
 	}
-	st := envspec.ProfileStatus{Profile: ps.p}
+	prof, prepErr, preparing := ps.p, ps.prepErr, ps.preparing
+	m.mu.Unlock()
+	st := envspec.ProfileStatus{Profile: prof}
 	switch {
-	case ps.prepErr != "":
-		st.NotReady, st.State = ps.prepErr, "failed"
-	case ps.preparing:
+	case prepErr != "":
+		st.NotReady, st.State = prepErr, "failed"
+	case preparing:
 		st.NotReady, st.State = "preparing", "preparing"
 	default:
 		if err := m.profileReady(name); err != nil {
@@ -536,23 +550,27 @@ func (m *Manager) refreshDockerCapacity(ctx context.Context, kind envspec.Kind, 
 
 func (m *Manager) prepareProfiles(kind envspec.Kind) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	var names []string
 	for name, ps := range m.profiles {
 		if ps.p.Prepare && ps.p.Kind == kind {
 			names = append(names, name)
 		}
 	}
+	m.wg.Add(len(names))
 	m.mu.Unlock()
 	for _, name := range names {
-		m.wg.Add(1)
-		go func() {
+		go func(n string) {
 			defer m.wg.Done()
-			_ = m.ensureProfileImage(m.ctx, name, func(envspec.Progress) {})
-		}()
+			_ = m.ensureProfileImage(m.ctx, n, func(envspec.Progress) {})
+		}(name)
 	}
 }
 
-func (m *Manager) ensureProfileImage(ctx context.Context, name string, progress func(envspec.Progress)) error {
+func (m *Manager) ensureProfileImage(ctx context.Context, name string, progress func(envspec.Progress)) (retErr error) {
 	m.mu.Lock()
 	ps, ok := m.profiles[name]
 	if !ok {
@@ -563,8 +581,29 @@ func (m *Manager) ensureProfileImage(ctx context.Context, name string, progress 
 		m.mu.Unlock()
 		return nil
 	}
+	if flight := ps.prepCall; flight != nil {
+		m.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	flight := &prepFlight{done: make(chan struct{})}
+	ps.prepCall = flight
 	p, digest := ps.p, ps.digest
 	m.mu.Unlock()
+	defer func() {
+		flight.err = retErr
+		m.mu.Lock()
+		if ps2, ok := m.profiles[name]; ok && ps2.prepCall == flight {
+			ps2.prepCall = nil
+		}
+		m.mu.Unlock()
+		close(flight.done)
+	}()
+
 	if progress == nil {
 		progress = func(envspec.Progress) {}
 	}
@@ -618,9 +657,7 @@ func (m *Manager) setPrep(name string, preparing bool, errStr string) {
 	defer m.mu.Unlock()
 	if ps, ok := m.profiles[name]; ok {
 		ps.preparing = preparing
-		if errStr != "" {
-			ps.prepErr = errStr
-		}
+		ps.prepErr = errStr
 	}
 }
 
@@ -629,15 +666,6 @@ func errText(err error) string {
 		return ""
 	}
 	return err.Error()
-}
-
-func (m *Manager) profileReuses(name string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if ps := m.profiles[name]; ps != nil {
-		return ps.p.Reuse
-	}
-	return false
 }
 
 func (m *Manager) profileDigest(name string) string {

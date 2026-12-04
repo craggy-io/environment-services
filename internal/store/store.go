@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS envs (
   cost_mem_mb INTEGER NOT NULL DEFAULT 0, cost_disk_mb INTEGER NOT NULL DEFAULT 0,
   created INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS envs_phase_pool ON envs(phase, cost_pool);
 CREATE TABLE IF NOT EXISTS operations (
   id TEXT PRIMARY KEY, env TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1,
   kind TEXT NOT NULL, owner_scope TEXT NOT NULL DEFAULT '',
@@ -188,6 +189,7 @@ CREATE TABLE IF NOT EXISTS operations (
 CREATE UNIQUE INDEX IF NOT EXISTS operations_request_key
   ON operations(owner_scope, request_key) WHERE request_key <> '';
 CREATE INDEX IF NOT EXISTS operations_env ON operations(env);
+CREATE INDEX IF NOT EXISTS operations_outcome_created ON operations(outcome, created);
 CREATE TABLE IF NOT EXISTS leases (
   env TEXT PRIMARY KEY, lease_id TEXT NOT NULL DEFAULT '',
   epoch INTEGER NOT NULL DEFAULT 0, holder TEXT NOT NULL DEFAULT '',
@@ -197,6 +199,7 @@ CREATE TABLE IF NOT EXISTS borrows (
   env TEXT NOT NULL, job TEXT NOT NULL, expires INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (env, job)
 );
+CREATE INDEX IF NOT EXISTS borrows_job ON borrows(job);
 CREATE TABLE IF NOT EXISTS conditions (
   env TEXT NOT NULL, generation INTEGER NOT NULL, name TEXT NOT NULL,
   status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
@@ -223,7 +226,8 @@ CREATE TABLE IF NOT EXISTS events (
   env TEXT NOT NULL DEFAULT '', job TEXT NOT NULL DEFAULT '',
   session TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL DEFAULT '',
   ts INTEGER NOT NULL, data TEXT NOT NULL DEFAULT '{}'
-);`
+);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);`
 
 // Store wraps the state database. MaxOpenConns(1) serialises writers.
 type Store struct {
@@ -233,7 +237,10 @@ type Store struct {
 
 // Open opens (creating) the state database at path.
 func Open(path string) (*Store, error) {
-	db, err := sqlite.Open(context.Background(), path, sqlite.Options{ForeignKeys: true})
+	db, err := sqlite.Open(context.Background(), path, sqlite.Options{
+		ForeignKeys: true,
+		Synchronous: sqlite.SyncNormal,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +365,16 @@ func (s *Store) GetEnv(id string) (Env, error) {
 
 // ListEnvs reads all env rows, oldest first.
 func (s *Store) ListEnvs() ([]Env, error) {
-	rows, err := s.db.Query(`SELECT ` + envCols + ` FROM envs ORDER BY created ASC, id ASC`)
+	return s.queryEnvs(`SELECT ` + envCols + ` FROM envs ORDER BY created ASC, id ASC`)
+}
+
+// ListLiveEnvs reads non-terminal env rows, oldest first.
+func (s *Store) ListLiveEnvs() ([]Env, error) {
+	return s.queryEnvs(`SELECT ` + envCols + ` FROM envs WHERE phase NOT IN ('released','failed') ORDER BY created ASC, id ASC`)
+}
+
+func (s *Store) queryEnvs(query string, args ...any) ([]Env, error) {
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -374,12 +390,35 @@ func (s *Store) ListEnvs() ([]Env, error) {
 	return out, rows.Err()
 }
 
+// PhaseCost splits a pool's reserved admission cost between acquiring and
+// present environments.
+type PhaseCost struct {
+	AcquiringCPUs  float64
+	AcquiringMemMB int64
+	PresentCPUs    float64
+	PresentMemMB   int64
+}
+
 // ReservedCost sums admission cost over envs in acquiring|present for a
 // pool: admission is a query, not a ledger, so it cannot leak.
 func (s *Store) ReservedCost(pool envspec.Pool) (cpus float64, memMB int64, err error) {
 	err = s.db.QueryRow(`SELECT COALESCE(SUM(cost_cpus),0), COALESCE(SUM(cost_mem_mb),0)
 		FROM envs WHERE cost_pool=? AND phase IN ('acquiring','present')`, string(pool)).Scan(&cpus, &memMB)
 	return cpus, memMB, err
+}
+
+// ReservedCostByPhase sums admission cost for a pool split between acquiring
+// and already-present environments.
+func (s *Store) ReservedCostByPhase(pool envspec.Pool) (PhaseCost, error) {
+	var c PhaseCost
+	err := s.db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN phase='acquiring' THEN cost_cpus ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN phase='acquiring' THEN cost_mem_mb ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN phase='present' THEN cost_cpus ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN phase='present' THEN cost_mem_mb ELSE 0 END), 0)
+		FROM envs WHERE cost_pool=? AND phase IN ('acquiring','present')`, string(pool)).
+		Scan(&c.AcquiringCPUs, &c.AcquiringMemMB, &c.PresentCPUs, &c.PresentMemMB)
+	return c, err
 }
 
 // --- provision / attach insert ---
@@ -402,6 +441,9 @@ func (s *Store) InsertProvision(e Env, op Operation, lease Lease, now time.Time)
 			}
 			envRow, err := scanEnv(tx.QueryRow(`SELECT `+envCols+` FROM envs WHERE id=?`, existing.Env))
 			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return e, op, false, fmt.Errorf("%w: env %s", ErrNotFound, existing.Env)
+				}
 				return e, op, false, s.fail(err)
 			}
 			return envRow, existing, true, nil
@@ -542,7 +584,7 @@ func (s *Store) PendingOperations() ([]Operation, error) {
 func (s *Store) UpdateOperation(o Operation, now time.Time) error {
 	res, err := s.db.Exec(`UPDATE operations SET phase=?,attempt=?,next_attempt=?,deadline=?,outcome=?,external_ids=?,disposition=?,error=?,updated=? WHERE id=?`,
 		o.Phase, o.Attempt, ts(o.NextAttempt), ts(o.Deadline), string(o.Outcome), o.ExternalIDs, o.Disposition, o.Error, ts(now), o.ID)
-	return s.fail(requireOne(res, err))
+	return s.failOnWrite(requireOne(res, err))
 }
 
 // --- typed env transitions (all revision-conditional, event in same tx) ---
@@ -634,6 +676,9 @@ func (s *Store) BeginRelease(e Env, op Operation, now time.Time) (Env, Operation
 	defer tx.Rollback()
 	cur, err := scanEnv(tx.QueryRow(`SELECT `+envCols+` FROM envs WHERE id=?`, e.ID))
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return e, op, fmt.Errorf("%w: env %s", ErrNotFound, e.ID)
+		}
 		return e, op, s.fail(err)
 	}
 	if cur.Phase.Terminal() {
@@ -647,9 +692,16 @@ func (s *Store) BeginRelease(e Env, op Operation, now time.Time) (Env, Operation
 	}
 	res, err := tx.Exec(`UPDATE envs SET desired='released',phase='releasing',revision=revision+1 WHERE id=? AND revision=?`, cur.ID, cur.Revision)
 	if err := requireOne(res, err); err != nil {
-		return cur, op, err
+		return cur, op, s.failOnWrite(err)
+	}
+	if _, err := tx.Exec(`UPDATE operations SET outcome='failed',error='released during provisioning',updated=? WHERE env=? AND kind IN ('provision','attach') AND outcome IN ('pending','unknown')`,
+		ts(now), cur.ID); err != nil {
+		return cur, op, s.fail(err)
 	}
 	op.Env, op.Generation = cur.ID, cur.Generation
+	if cur.Phase == envspec.StateAcquiring && op.Disposition == "" {
+		op.Disposition = "destroy"
+	}
 	if err := insertOp(tx, op); err != nil {
 		return cur, op, s.fail(err)
 	}
@@ -726,19 +778,16 @@ func (s *Store) SetPresence(e Env, p Presence, now time.Time) (Env, error) {
 }
 
 // ClaimWarm atomically claims one warm present env of a profile: the
-// conditional update bumps generation+revision, installs the new owner
-// and a fresh lease at epoch+1, and records the idempotency op. Exactly
-// one concurrent caller wins; losers get found=false.
-func (s *Store) ClaimWarm(profile string, owner envspec.Owner, leaseID string, expires time.Time, op Operation, now time.Time) (Env, Lease, bool, error) {
-	rows, err := s.ListEnvs()
+// conditional update bumps generation+revision, installs the new owner,
+// caller spec, and a fresh lease at epoch+1, and records the idempotency op.
+// Exactly one concurrent caller wins; losers get found=false.
+func (s *Store) ClaimWarm(profile string, owner envspec.Owner, spec envspec.Spec, leaseID string, expires time.Time, op Operation, now time.Time) (Env, Lease, bool, error) {
+	rows, err := s.queryEnvs(`SELECT `+envCols+` FROM envs WHERE warm=1 AND phase='present' AND desired='present' AND profile=? ORDER BY created ASC, id ASC`, profile)
 	if err != nil {
 		return Env{}, Lease{}, false, err
 	}
 	for _, cand := range rows {
-		if !cand.Warm || cand.Phase != envspec.StatePresent || cand.Desired != DesiredPresent || cand.Profile != profile {
-			continue
-		}
-		envRow, lease, won, err := s.claimOne(cand, owner, leaseID, expires, op, now)
+		envRow, lease, won, err := s.claimOne(cand, owner, spec, leaseID, expires, op, now)
 		if err != nil {
 			return Env{}, Lease{}, false, err
 		}
@@ -749,15 +798,16 @@ func (s *Store) ClaimWarm(profile string, owner envspec.Owner, leaseID string, e
 	return Env{}, Lease{}, false, nil
 }
 
-func (s *Store) claimOne(cand Env, owner envspec.Owner, leaseID string, expires time.Time, op Operation, now time.Time) (Env, Lease, bool, error) {
+func (s *Store) claimOne(cand Env, owner envspec.Owner, spec envspec.Spec, leaseID string, expires time.Time, op Operation, now time.Time) (Env, Lease, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return cand, Lease{}, false, s.fail(err)
 	}
 	defer tx.Rollback()
 	ownerJSON, _ := json.Marshal(owner)
-	res, err := tx.Exec(`UPDATE envs SET warm=0,owner=?,generation=generation+1,revision=revision+1
-		WHERE id=? AND revision=? AND warm=1 AND phase='present' AND desired='present'`, ownerJSON, cand.ID, cand.Revision)
+	specJSON, _ := json.Marshal(spec)
+	res, err := tx.Exec(`UPDATE envs SET warm=0,owner=?,spec=?,generation=generation+1,revision=revision+1
+		WHERE id=? AND revision=? AND warm=1 AND phase='present' AND desired='present'`, ownerJSON, specJSON, cand.ID, cand.Revision)
 	if err != nil {
 		return cand, Lease{}, false, s.fail(err)
 	}
@@ -774,7 +824,7 @@ func (s *Store) claimOne(cand Env, owner envspec.Owner, leaseID string, expires 
 		lease.Env, lease.LeaseID, lease.Epoch, lease.Holder, ts(lease.Expires), string(lease.State)); err != nil {
 		return cand, Lease{}, false, s.fail(err)
 	}
-	cand.Warm, cand.Owner, cand.Generation, cand.Revision = false, owner, cand.Generation+1, cand.Revision+1
+	cand.Warm, cand.Owner, cand.Spec, cand.Generation, cand.Revision = false, owner, spec, cand.Generation+1, cand.Revision+1
 	op.Env, op.Generation, op.Outcome, op.Phase = cand.ID, cand.Generation, OutcomeOK, "present"
 	if err := insertOp(tx, op); err != nil {
 		return cand, Lease{}, false, s.fail(err)
@@ -828,16 +878,25 @@ func (s *Store) failOnWrite(err error) error {
 	return s.fail(err)
 }
 
-// ExpireLease marks a held lease expired (reaper).
-func (s *Store) ExpireLease(envID string, e Env, now time.Time) error {
+// ExpireLease marks a held lease expired if its epoch matches, its expiry is
+// armed and due at now, and no live borrows exist.
+func (s *Store) ExpireLease(envID string, epoch int64, e Env, now time.Time) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return s.fail(err)
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE leases SET state='expired' WHERE env=? AND state='held'`, envID)
+	var borrows int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM borrows WHERE env=? AND (expires=0 OR expires>?)`, envID, ts(now)).Scan(&borrows); err != nil {
+		return s.fail(err)
+	}
+	if borrows > 0 {
+		return fmt.Errorf("%w: environment %s has active borrows", ErrConflict, envID)
+	}
+	res, err := tx.Exec(`UPDATE leases SET state='expired' WHERE env=? AND epoch=? AND state='held' AND expires>0 AND expires<=?`,
+		envID, epoch, ts(now))
 	if err := requireOne(res, err); err != nil {
-		return err
+		return s.failOnWrite(err)
 	}
 	if err := emitExec(tx, EventFor("lease.expired", e, now, map[string]any{"kind": "env"})); err != nil {
 		return s.fail(err)
@@ -846,20 +905,31 @@ func (s *Store) ExpireLease(envID string, e Env, now time.Time) error {
 }
 
 // TransferLease hands an env to a new owner under a fresh lease ID and
-// epoch+1 (old handles die). Blocked by the caller when borrows exist.
+// epoch+1 (old handles die). Enforces present/present and no active borrows
+// atomically inside the transaction.
 func (s *Store) TransferLease(e Env, to envspec.Owner, leaseID string, expires time.Time, now time.Time) (Env, Lease, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return e, Lease{}, s.fail(err)
 	}
 	defer tx.Rollback()
+	var borrows int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM borrows WHERE env=? AND (expires=0 OR expires>?)`, e.ID, ts(now)).Scan(&borrows); err != nil {
+		return e, Lease{}, s.fail(err)
+	}
+	if borrows > 0 {
+		return e, Lease{}, fmt.Errorf("%w: environment %s has active borrows", ErrConflict, e.ID)
+	}
 	ownerJSON, _ := json.Marshal(to)
-	res, err := tx.Exec(`UPDATE envs SET owner=?,revision=revision+1 WHERE id=? AND revision=? AND warm=0`, ownerJSON, e.ID, e.Revision)
+	res, err := tx.Exec(`UPDATE envs SET owner=?,revision=revision+1 WHERE id=? AND revision=? AND warm=0 AND phase='present' AND desired='present'`,
+		ownerJSON, e.ID, e.Revision)
 	if err := requireOne(res, err); err != nil {
-		return e, Lease{}, err
+		return e, Lease{}, s.failOnWrite(err)
 	}
 	var epoch int64
-	_ = tx.QueryRow(`SELECT epoch FROM leases WHERE env=?`, e.ID).Scan(&epoch)
+	if err := tx.QueryRow(`SELECT epoch FROM leases WHERE env=?`, e.ID).Scan(&epoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return e, Lease{}, s.fail(err)
+	}
 	lease := Lease{Env: e.ID, LeaseID: leaseID, Epoch: epoch + 1, Holder: to.ID, Expires: expires, State: LeaseHeld}
 	if _, err := tx.Exec(`INSERT INTO leases(env,lease_id,epoch,holder,expires,state) VALUES(?,?,?,?,?,?)
 		ON CONFLICT(env) DO UPDATE SET lease_id=excluded.lease_id,epoch=excluded.epoch,holder=excluded.holder,expires=excluded.expires,state=excluded.state`,
@@ -884,6 +954,12 @@ func (s *Store) SetBorrow(envID, job string, exp time.Time) error {
 
 func (s *Store) DropBorrow(envID, job string) error {
 	_, err := s.db.Exec(`DELETE FROM borrows WHERE env=? AND job=?`, envID, job)
+	return s.fail(err)
+}
+
+// DeleteJobBorrows removes every borrow held by job in a single statement.
+func (s *Store) DeleteJobBorrows(job string) error {
+	_, err := s.db.Exec(`DELETE FROM borrows WHERE job=?`, job)
 	return s.fail(err)
 }
 
@@ -952,19 +1028,38 @@ func scanActivity(row interface{ Scan(...any) error }) (Activity, error) {
 	return a, err
 }
 
-// UpsertActivity declares (or re-declares) a desired activity.
+// UpsertActivity declares (or re-declares) a desired activity. Re-declaring
+// with desired="running" resets runtime state/backoff so a stopped or failed
+// activity restarts cleanly.
 func (s *Store) UpsertActivity(a Activity) error {
 	_, err := s.db.Exec(`INSERT INTO activities(`+actCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(env,generation,name) DO UPDATE SET kind=excluded.kind,desired=excluded.desired,required=excluded.required,params=excluded.params`,
+		ON CONFLICT(env,generation,name) DO UPDATE SET
+			kind=excluded.kind,
+			desired=excluded.desired,
+			required=excluded.required,
+			params=excluded.params,
+			state=CASE WHEN excluded.desired='running' THEN 'pending' ELSE activities.state END,
+			attempts=CASE WHEN excluded.desired='running' THEN 0 ELSE activities.attempts END,
+			next_attempt=CASE WHEN excluded.desired='running' THEN 0 ELSE activities.next_attempt END,
+			last_error=CASE WHEN excluded.desired='running' THEN '' ELSE activities.last_error END`,
 		a.Env, a.Generation, a.Name, string(a.Kind), a.Desired, b2i(a.Required), string(a.State),
 		a.Attempts, ts(a.NextAttempt), ts(a.LastOK), a.LastError, a.Params)
 	return s.fail(err)
 }
 
-// UpdateActivity records reconciler progress for one activity.
+// UpdateActivity records full reconciler state for one activity (including desired and params).
 func (s *Store) UpdateActivity(a Activity) error {
 	res, err := s.db.Exec(`UPDATE activities SET desired=?,state=?,attempts=?,next_attempt=?,last_ok=?,last_error=?,params=? WHERE env=? AND generation=? AND name=?`,
 		a.Desired, string(a.State), a.Attempts, ts(a.NextAttempt), ts(a.LastOK), a.LastError, a.Params, a.Env, a.Generation, a.Name)
+	return s.failOnWrite(requireOne(res, err))
+}
+
+// UpdateActivityState records runtime progress for one activity without
+// overwriting desired or params, so runner transitions cannot resurrect an
+// activity concurrently stopped by release or unpin.
+func (s *Store) UpdateActivityState(a Activity) error {
+	res, err := s.db.Exec(`UPDATE activities SET state=?,attempts=?,next_attempt=?,last_ok=?,last_error=? WHERE env=? AND generation=? AND name=?`,
+		string(a.State), a.Attempts, ts(a.NextAttempt), ts(a.LastOK), a.LastError, a.Env, a.Generation, a.Name)
 	return s.failOnWrite(requireOne(res, err))
 }
 

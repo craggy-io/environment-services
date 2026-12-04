@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -81,6 +82,9 @@ type Adapter struct {
 	Start func(context.Context) error
 	// BootTimeout bounds StartBackend (default bootTimeout).
 	BootTimeout time.Duration
+
+	sidecarMu    sync.Mutex
+	sidecarBuilt bool
 }
 
 // New builds an adapter from the default client (DOCKER_HOST aware).
@@ -239,7 +243,12 @@ func (a *Adapter) Discover(ctx context.Context, scope adapter.Scope) ([]adapter.
 	if mgr == "" {
 		mgr = a.ManagerID
 	}
-	res, err := a.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	labelFilter := LabelEnv
+	if scope.EnvID != "" {
+		labelFilter = LabelEnv + "=" + scope.EnvID
+	}
+	filters := make(client.Filters).Add("label", labelFilter)
+	res, err := a.cli.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: filters})
 	if err != nil {
 		return nil, engineErr(err)
 	}

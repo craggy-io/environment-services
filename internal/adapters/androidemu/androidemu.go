@@ -24,6 +24,7 @@ import (
 	osexec "os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,8 +75,13 @@ type componentSink struct {
 
 // New builds the adapter over the discovered SDK.
 func New(stateDir string) *Adapter {
-	return &Adapter{SDK: sdkRoot(), StateDir: stateDir, HostArch: runtime.GOARCH,
-		ADB: adb.New(), GRPCBase: 8554, ports: map[int]string{}}
+	sdk := sdkRoot()
+	client := adb.New()
+	if sdk != "" {
+		client.ADBBin = filepath.Join(sdk, "platform-tools", exe("adb"))
+	}
+	return &Adapter{SDK: sdk, StateDir: stateDir, HostArch: runtime.GOARCH,
+		ADB: client, GRPCBase: 8554, ports: map[int]string{}}
 }
 
 func (d *Adapter) transport() androiddev.Transport {
@@ -84,6 +90,9 @@ func (d *Adapter) transport() androiddev.Transport {
 	}
 	if d.ADB == nil {
 		d.ADB = adb.New()
+	}
+	if d.ADB.ADBBin == "" && d.SDK != "" {
+		d.ADB.ADBBin = filepath.Join(d.SDK, "platform-tools", exe("adb"))
 	}
 	return androiddev.ClientTransport{C: d.ADB}
 }
@@ -172,7 +181,8 @@ func (d *Adapter) cmdlineTool(name string) string {
 	}
 	matches, _ := filepath.Glob(filepath.Join(d.SDK, "cmdline-tools", "*", "bin", toolFile(name)))
 	if len(matches) > 0 {
-		return matches[0]
+		sort.Strings(matches)
+		return matches[len(matches)-1]
 	}
 	return filepath.Join(d.SDK, "tools", "bin", toolFile(name))
 }
@@ -198,12 +208,24 @@ func sdkEnv(sdk, avdHome string) []string {
 		}
 		env = append(env, k+"="+v)
 	}
+	unset := func(k string) {
+		kept := env[:0]
+		for _, kv := range env {
+			if !strings.HasPrefix(strings.ToUpper(kv), k+"=") {
+				kept = append(kept, kv)
+			}
+		}
+		env = kept
+	}
 	set("ANDROID_SDK_ROOT", sdk)
 	set("ANDROID_HOME", sdk)
 	set("ANDROID_AVD_HOME", avdHome)
-	// The SDK's tools are Java programs: give them the Java found.
+	// The SDK's tools are Java programs: give them the Java found, and
+	// drop a stale/broken JAVA_HOME when falling back to java on PATH.
 	if home, _ := javaHome(studioRuntimes()); home != "" {
 		set("JAVA_HOME", home)
+	} else if cur := os.Getenv("JAVA_HOME"); cur != "" && !hasJava(cur) {
+		unset("JAVA_HOME")
 	}
 	return env
 }
@@ -287,7 +309,11 @@ func (d *Adapter) Cost(s envspec.Spec) adapter.Cost {
 	if mem == 0 {
 		mem = 3072
 	}
-	return adapter.Cost{Pool: envspec.PoolHost, CPUs: s.Resources.CPUs, MemoryMB: mem + 512 /* qemu overhead */, DiskMB: s.Resources.DiskMB}
+	cpus := s.Resources.CPUs
+	if cpus == 0 {
+		cpus = 2
+	}
+	return adapter.Cost{Pool: envspec.PoolHost, CPUs: cpus, MemoryMB: mem + 512 /* qemu overhead */, DiskMB: s.Resources.DiskMB}
 }
 
 func serialPort(serial string) int {
@@ -327,21 +353,35 @@ func (d *Adapter) Observe(ctx context.Context, op adapter.OpContext, ref adapter
 		return obs, nil
 	}
 	for _, dev := range devs {
-		if dev.Serial == serial && dev.State == "device" {
-			obs.Presence = adapter.Present
-			return obs, nil
+		if dev.Serial != serial {
+			continue
 		}
+		if dev.State == "device" {
+			obs.Presence = adapter.Present
+		} else {
+			obs.Presence = adapter.Unknown
+			obs.Detail = "adb state " + dev.State
+		}
+		return obs, nil
 	}
 	// Not listed: an emulator process still running on the port means
 	// adb has not (re)seen it yet — Unknown, not Absent.
-	pid, port := 0, serialPort(serial)
+	pid, port, avd := 0, serialPort(serial), ""
 	if cache != nil {
-		pid, port = cache.PID, cache.Port
+		pid, port, avd = cache.PID, cache.Port, cache.AVD
 	}
-	if emulatorProcess(pid, port) != nil {
+	if d.findProcess(pid, port, avd) != nil {
 		obs.Presence = adapter.Unknown
 		obs.Detail = "emulator process alive but adb does not list " + serial
 		return obs, nil
+	}
+	// Confirmed absent: reclaim port and drop stale cache so externally
+	// crashed emulators don't leak out of the 16-port pool.
+	if port > 0 {
+		d.freePortForEnv(port, ref.EnvID)
+	}
+	if ref.EnvID != "" && cache != nil {
+		_ = os.Remove(d.cachePath(ref.EnvID))
 	}
 	obs.Presence = adapter.Absent
 	return obs, nil
@@ -419,6 +459,11 @@ func (d *Adapter) cacheBySerial() map[string]string {
 		}
 		var c instanceCache
 		if json.Unmarshal(b, &c) == nil && c.Serial != "" {
+			// Skip stale cache files whose recorded PID is dead so a foreign
+			// emulator reusing the same port is never adopted as ours.
+			if c.PID > 0 && d.findProcess(c.PID, c.Port, c.AVD) == nil {
+				continue
+			}
 			out[c.Serial] = c.Env
 		}
 	}

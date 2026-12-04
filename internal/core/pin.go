@@ -80,7 +80,7 @@ func (m *Manager) PinCollector(ctx context.Context, envID, stream string, params
 		return nil, fmt.Errorf("%w: environment %s is %s", signalcore.ErrNoTarget, envID, e.Phase)
 	}
 	r := m.refreshRuntimeEnv(envID)
-	if r == nil {
+	if r == nil || r.generation != e.Generation {
 		return nil, fmt.Errorf("%w: environment %s is not running", signalcore.ErrNoTarget, envID)
 	}
 	if _, err := resolveCollector(ctx, r, stream); err != nil {

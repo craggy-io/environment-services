@@ -201,8 +201,8 @@ func manifestOf(ctx context.Context, src envspec.Source) ([]envspec.Entry, error
 	return out, nil
 }
 
-// firstFile returns the first non-directory entry's bytes.
-func firstFile(ctx context.Context, src envspec.Source) ([]byte, error) {
+// openFirstFile opens the first non-directory entry for streaming reads.
+func openFirstFile(ctx context.Context, src envspec.Source) (io.ReadCloser, error) {
 	for en, err := range src.Entries(ctx) {
 		if err != nil {
 			return nil, err
@@ -210,12 +210,7 @@ func firstFile(ctx context.Context, src envspec.Source) ([]byte, error) {
 		if en.IsDir() {
 			continue
 		}
-		rc, err := src.Open(ctx, en)
-		if err != nil {
-			return nil, err
-		}
-		defer rc.Close()
-		return io.ReadAll(rc)
+		return src.Open(ctx, en)
 	}
 	return nil, errors.New("artifact has no files")
 }

@@ -184,7 +184,7 @@ func TestDetachRemovesOnlyOwnedFrida(t *testing.T) {
 	if err := inst.Dispose(ctx, adapter.OpContext{}, adapter.Disconnect); err != nil {
 		t.Fatal(err)
 	}
-	if !f.saw("pkill -f") {
+	if !f.saw("kill $pids") {
 		t.Fatalf("detach did not stop the frida-server it started; cmds=%v", f.commands)
 	}
 	// Nothing destructive ran against the device itself.
@@ -206,5 +206,56 @@ func TestObserveUnknownWhenBackendDown(t *testing.T) {
 	}
 	if _, err := a.Discover(context.Background(), adapter.Scope{}); !errors.Is(err, adapter.ErrBackendDown) {
 		t.Fatalf("discover = %v", err)
+	}
+}
+
+func TestObserveAbsentReleasesClaimForReattach(t *testing.T) {
+	ctx := context.Background()
+	f := newFakePhys()
+	a := New()
+	a.Transport = f
+	inst, err := a.Attach(ctx, adapter.OpContext{EnvID: "env_1"}, physSpec(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate USB disconnect.
+	f.devices = nil
+	obs, err := a.Observe(ctx, adapter.OpContext{}, inst.Ref())
+	if err != nil || obs.Presence != adapter.Absent || obs.Attached {
+		t.Fatalf("observe absent = %+v err=%v", obs, err)
+	}
+	// Device reconnects: a new env must be able to attach without ErrConflict.
+	f.devices = []adb.Device{{Serial: "PIXEL1", State: "device"}}
+	if _, err := a.Attach(ctx, adapter.OpContext{EnvID: "env_2"}, physSpec(), nil); err != nil {
+		t.Fatalf("re-attach after USB drop failed: %v", err)
+	}
+	// Observe for old env_1 must report Attached=false even while env_2 holds PIXEL1.
+	obs1, _ := a.Observe(ctx, adapter.OpContext{}, inst.Ref())
+	if obs1.Attached {
+		t.Fatalf("env_1 Observe reported Attached=true while env_2 holds serial")
+	}
+}
+
+func TestAttachAcceptsMDNSWirelessSerial(t *testing.T) {
+	f := newFakePhys()
+	serial := "adb-PIXEL1-aBcDeF._adb-tls-connect._tcp"
+	f.devices = []adb.Device{{Serial: serial, State: "device"}}
+	a := New()
+	a.Transport = f
+	spec := physSpec()
+	spec.Params[ParamSerial] = serial
+	if _, err := a.Attach(context.Background(), adapter.OpContext{EnvID: "env_wifi"}, spec, nil); err != nil {
+		t.Fatalf("mDNS wireless serial rejected: %v", err)
+	}
+}
+
+func TestOpenSucceedsWhenDeviceOffline(t *testing.T) {
+	f := newFakePhys()
+	f.devErr = errors.New("offline")
+	a := New()
+	a.Transport = f
+	inst, err := a.Open(context.Background(), adapter.OpContext{}, adapter.Ref{EnvID: "env_1", External: "PIXEL1"}, physSpec())
+	if err != nil || inst == nil {
+		t.Fatalf("Open on offline device failed: inst=%v err=%v", inst, err)
 	}
 }

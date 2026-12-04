@@ -18,8 +18,14 @@ var seq uint16
 func NewID(prefix string) string {
 	idMu.Lock()
 	ms := time.Now().UnixMilli()
-	if ms == lastMS {
+	if ms <= lastMS {
+		ms = lastMS
 		seq++
+		if seq >= 4096 {
+			ms++
+			seq = 0
+		}
+		lastMS = ms
 	} else {
 		lastMS, seq = ms, 0
 	}

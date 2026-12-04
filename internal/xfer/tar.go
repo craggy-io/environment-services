@@ -18,7 +18,11 @@ import (
 	"github.com/craggy-io/environment-services/envspec"
 )
 
-const spoolThreshold = 1 << 20 // <1MiB in memory, larger spooled
+const (
+	spoolThreshold        = 1 << 20 // <1MiB in memory, larger spooled
+	progressReportEvery   = 100 * time.Millisecond
+	maxSymlinkResolveHops = 40
+)
 
 // WriteTar streams src as tar to w, straight from Source.Open with no temp
 // file or Materialize copy. Entries are written in stream order.
@@ -33,6 +37,7 @@ func WriteTarSubset(ctx context.Context, src envspec.Source, only map[string]boo
 
 func writeTarEntries(ctx context.Context, src envspec.Source, only map[string]bool, w io.Writer, opts Options, op string) (envspec.TransferStats, error) {
 	start := time.Now()
+	lastReport := start
 	var st envspec.TransferStats
 	tw := tar.NewWriter(w)
 	directories := map[string]bool{}
@@ -73,8 +78,44 @@ func writeTarEntries(ctx context.Context, src envspec.Source, only map[string]bo
 		if !e.IsDir() {
 			st.Files++
 		}
-		st.Elapsed = time.Since(start)
-		opts.report(st, op)
+		if opts.Progress != nil {
+			if now := time.Now(); now.Sub(lastReport) >= progressReportEvery {
+				lastReport = now
+				st.Elapsed = now.Sub(start)
+				opts.report(st, op)
+			}
+		}
+	}
+	if len(opts.ExtraFiles) > 0 {
+		names := make([]string, 0, len(opts.ExtraFiles))
+		for name := range opts.ExtraFiles {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return st, err
+			}
+			if err := writeTarParents(tw, name, directories); err != nil {
+				return st, err
+			}
+			content := opts.ExtraFiles[name]
+			hdr := &tar.Header{
+				Name:     name,
+				Typeflag: tar.TypeReg,
+				Mode:     0o644,
+				Size:     int64(len(content)),
+				ModTime:  time.Unix(0, 0),
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				return st, err
+			}
+			if len(content) > 0 {
+				if _, err := tw.Write(content); err != nil {
+					return st, err
+				}
+			}
+		}
 	}
 	if err := tw.Close(); err != nil {
 		return st, err
@@ -169,6 +210,7 @@ type pendingFile struct {
 // and adds fan out to workers only for a ConcurrentSink.
 func ReadTar(ctx context.Context, r io.Reader, sink envspec.Sink, opts Options) (envspec.TransferStats, error) {
 	start := time.Now()
+	lastReport := start
 	var st envspec.TransferStats
 	var mu sync.Mutex
 	tr := tar.NewReader(r)
@@ -202,22 +244,33 @@ func ReadTar(ctx context.Context, r io.Reader, sink envspec.Sink, opts Options) 
 			}()
 		}
 	}
+	finishWorkers := func() {
+		if jobs != nil {
+			close(jobs)
+			wg.Wait()
+		}
+	}
 	emit := func(pf pendingFile) error {
 		if jobs != nil {
-			jobs <- pf
-			return nil
+			select {
+			case jobs <- pf:
+				return nil
+			case <-ctx.Done():
+				cleanupPending(pf)
+				return ctx.Err()
+			}
 		}
 		return deliver(sink, pf)
 	}
 	var entries int
 	var totalBytes int64
+	maxBytes := opts.maxBytes()
+	maxFiles := opts.maxFiles()
+	seenSymlinks := map[string]string{}
 
 	for {
 		if err := ctx.Err(); err != nil {
-			if jobs != nil {
-				close(jobs)
-				wg.Wait()
-			}
+			finishWorkers()
 			return st, err
 		}
 		hdr, err := tr.Next()
@@ -225,10 +278,7 @@ func ReadTar(ctx context.Context, r io.Reader, sink envspec.Sink, opts Options) 
 			break
 		}
 		if err != nil {
-			if jobs != nil {
-				close(jobs)
-				wg.Wait()
-			}
+			finishWorkers()
 			return st, fmt.Errorf("xfer: tar read: %w", err)
 		}
 		name := cleanTarName(hdr.Name)
@@ -236,38 +286,36 @@ func ReadTar(ctx context.Context, r io.Reader, sink envspec.Sink, opts Options) 
 			continue
 		}
 		entries++
-		if entries > opts.maxFiles() {
-			if jobs != nil {
-				close(jobs)
-				wg.Wait()
-			}
-			return st, fmt.Errorf("xfer: tar has more than %d entries", opts.maxFiles())
+		if entries > maxFiles {
+			finishWorkers()
+			return st, fmt.Errorf("xfer: tar has more than %d entries", maxFiles)
 		}
 		if hdr.Typeflag == tar.TypeReg || hdr.Typeflag == tar.TypeRegA {
-			totalBytes += hdr.Size
-			if totalBytes > opts.maxBytes() {
-				if jobs != nil {
-					close(jobs)
-					wg.Wait()
-				}
-				return st, fmt.Errorf("xfer: tar expands beyond %d bytes", opts.maxBytes())
+			if hdr.Size < 0 || hdr.Size > maxBytes-totalBytes {
+				finishWorkers()
+				return st, fmt.Errorf("xfer: tar expands beyond %d bytes", maxBytes)
 			}
+			totalBytes += hdr.Size
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			continue // directories are implicit in the Sink tree model
 		case tar.TypeSymlink:
-			if !safeLinkTarget(name, hdr.Linkname) {
-				// A link out of the tree would let later entries write
-				// through it, outside the sink root.
+			resolvedName, ok := resolveThroughSymlinks(name, seenSymlinks)
+			if !ok || !safeLinkTarget(name, hdr.Linkname) || !safeLinkTarget(resolvedName, hdr.Linkname) {
+				// A link out of the tree (directly or chained through an
+				// earlier relative symlink) would let later entries write
+				// outside the sink root.
 				st.Skipped++
 				continue
 			}
+			if _, ok := resolveTargetThroughSymlinks(resolvedName, hdr.Linkname, seenSymlinks); !ok {
+				st.Skipped++
+				continue
+			}
+			seenSymlinks[resolvedName] = hdr.Linkname
 			if err := emit(pendingFile{path: name, mode: 0o120000, data: []byte(hdr.Linkname)}); err != nil {
-				if jobs != nil {
-					close(jobs)
-					wg.Wait()
-				}
+				finishWorkers()
 				return st, err
 			}
 			st.Files++
@@ -276,10 +324,7 @@ func ReadTar(ctx context.Context, r io.Reader, sink envspec.Sink, opts Options) 
 			if hdr.Size < spoolThreshold {
 				b, err := io.ReadAll(tr)
 				if err != nil {
-					if jobs != nil {
-						close(jobs)
-						wg.Wait()
-					}
+					finishWorkers()
 					return st, err
 				}
 				pf.data = b
@@ -287,39 +332,27 @@ func ReadTar(ctx context.Context, r io.Reader, sink envspec.Sink, opts Options) 
 			} else {
 				f, err := os.CreateTemp("", "craggy-xfer-*")
 				if err != nil {
-					if jobs != nil {
-						close(jobs)
-						wg.Wait()
-					}
+					finishWorkers()
 					return st, err
 				}
 				n, err := io.Copy(f, tr)
 				if err != nil {
 					f.Close()
 					os.Remove(f.Name())
-					if jobs != nil {
-						close(jobs)
-						wg.Wait()
-					}
+					finishWorkers()
 					return st, err
 				}
 				if _, err := f.Seek(0, io.SeekStart); err != nil {
 					f.Close()
 					os.Remove(f.Name())
-					if jobs != nil {
-						close(jobs)
-						wg.Wait()
-					}
+					finishWorkers()
 					return st, err
 				}
 				pf.file = f
 				st.Bytes += n
 			}
 			if err := emit(pf); err != nil {
-				if jobs != nil {
-					close(jobs)
-					wg.Wait()
-				}
+				finishWorkers()
 				return st, err
 			}
 			st.Files++
@@ -327,52 +360,133 @@ func ReadTar(ctx context.Context, r io.Reader, sink envspec.Sink, opts Options) 
 			// Skip exotic types rather than failing the whole transfer.
 			st.Skipped++
 		}
-		st.Elapsed = time.Since(start)
-		opts.report(st, "pull")
+		if opts.Progress != nil {
+			if now := time.Now(); now.Sub(lastReport) >= progressReportEvery {
+				lastReport = now
+				st.Elapsed = now.Sub(start)
+				opts.report(st, "pull")
+			}
+		}
 	}
-	if jobs != nil {
-		close(jobs)
-		wg.Wait()
-	}
+	finishWorkers()
 	st.Elapsed = time.Since(start)
 	opts.report(st, "pull")
 	return st, firstErr
 }
 
+func cleanupPending(pf pendingFile) {
+	if pf.file != nil {
+		name := pf.file.Name()
+		_ = pf.file.Close()
+		_ = os.Remove(name)
+	}
+}
+
 func deliver(sink envspec.Sink, pf pendingFile) error {
 	if pf.file != nil {
-		defer pf.file.Close()
-		defer os.Remove(pf.file.Name())
+		defer cleanupPending(pf)
 		return sink.Add(pf.path, pf.mode, pf.file)
 	}
 	return sink.Add(pf.path, pf.mode, bytes.NewReader(pf.data))
 }
 
 func cleanTarName(name string) string {
-	// Normalise "./a/b" and "a/b/" forms; reject escapes. A name with a
-	// ".." segment or a backslash is rejected outright (returns "") so
-	// no Sink implementation has to second-guess it.
-	if strings.ContainsAny(name, "\\\x00") {
+	// Normalise "./a/b", "a//b", "a/./b", and trailing "/" forms; reject
+	// escapes, NULs, backslashes, and Windows drive prefixes so no Sink
+	// implementation has to second-guess them.
+	if name == "" || strings.ContainsAny(name, "\\\x00") {
 		return ""
 	}
-	for _, seg := range strings.Split(name, "/") {
-		if seg == ".." {
+	parts := strings.Split(name, "/")
+	clean := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
 			return ""
 		}
-	}
-	for len(name) > 0 && (name[0] == '/' || name[0] == '.') {
-		if len(name) > 1 && name[0] == '.' && name[1] != '/' {
-			break
+		if len(clean) == 0 && len(seg) >= 2 && seg[1] == ':' {
+			return ""
 		}
-		name = name[1:]
-		if len(name) > 0 && name[0] == '/' {
-			name = name[1:]
+		clean = append(clean, seg)
+	}
+	return strings.Join(clean, "/")
+}
+
+// resolveThroughSymlinks resolves any parent components of slash-path name
+// that match previously seen symlinks, returning the resolved slash-path
+// inside the tree and whether it remained safely inside the tree.
+func resolveThroughSymlinks(name string, symlinks map[string]string) (string, bool) {
+	if len(symlinks) == 0 {
+		return name, true
+	}
+	dir, base := path.Split(name)
+	dir = strings.TrimSuffix(dir, "/")
+	if dir == "" {
+		return base, base != "" && base != "." && base != ".."
+	}
+	resolvedDir, ok := expandSymlinkPath(dir, symlinks, 0)
+	if !ok {
+		return "", false
+	}
+	if resolvedDir == "." || resolvedDir == "" {
+		return base, true
+	}
+	return resolvedDir + "/" + base, true
+}
+
+func resolveTargetThroughSymlinks(resolvedName, target string, symlinks map[string]string) (string, bool) {
+	if len(symlinks) == 0 {
+		return path.Join(path.Dir(resolvedName), target), true
+	}
+	base := path.Dir(resolvedName)
+	var full string
+	if base == "." {
+		full = target
+	} else {
+		full = base + "/" + target
+	}
+	return expandSymlinkPath(full, symlinks, 0)
+}
+
+func expandSymlinkPath(p string, symlinks map[string]string, hops int) (string, bool) {
+	cur := "."
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if cur == "." {
+				return "", false
+			}
+			cur = path.Dir(cur)
+			continue
+		}
+		if cur == "." {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		if target, ok := symlinks[cur]; ok {
+			if hops >= maxSymlinkResolveHops {
+				return "", false
+			}
+			parent := path.Dir(cur)
+			var next string
+			if parent == "." {
+				next = target
+			} else {
+				next = parent + "/" + target
+			}
+			var ok2 bool
+			cur, ok2 = expandSymlinkPath(next, symlinks, hops+1)
+			if !ok2 {
+				return "", false
+			}
 		}
 	}
-	if len(name) > 0 && name[len(name)-1] == '/' {
-		name = name[:len(name)-1]
-	}
-	return name
+	return cur, true
 }
 
 // safeLinkTarget reports whether a symlink at name (slash path inside

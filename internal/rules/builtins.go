@@ -138,6 +138,9 @@ func (e *Engine) makeGlobals(cs *compileState, inst *instance) starlark.StringDi
 			if err != nil {
 				return nil, err
 			}
+			if d <= 0 {
+				return nil, fmt.Errorf("window(): duration must be positive")
+			}
 			return &slWindow{w: &Window{dur: d, nowFn: cs.nowFn}}, nil
 		}),
 		"ewma": starlark.NewBuiltin("ewma", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -159,7 +162,7 @@ func (e *Engine) makeGlobals(cs *compileState, inst *instance) starlark.StringDi
 			return &slEWMA{e: &EWMA{halfLife: hl, nowFn: cs.nowFn}}, nil
 		}),
 		"counter": starlark.NewBuiltin("counter", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-			return &slCounter{c: &Counter{nowFn: cs.nowFn}}, nil
+			return &slCounter{c: &Counter{}}, nil
 		}),
 		"quantiles": starlark.NewBuiltin("quantiles", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 			if len(args) != 1 {
@@ -168,6 +171,9 @@ func (e *Engine) makeGlobals(cs *compileState, inst *instance) starlark.StringDi
 			d, err := parseDuration(args[0])
 			if err != nil {
 				return nil, err
+			}
+			if d <= 0 {
+				return nil, fmt.Errorf("quantiles(): duration must be positive")
 			}
 			return &slQuantiles{q: &Quantiles{w: &Window{dur: d, nowFn: cs.nowFn}}}, nil
 		}),
@@ -179,6 +185,9 @@ func (e *Engine) makeGlobals(cs *compileState, inst *instance) starlark.StringDi
 			if err != nil {
 				return nil, err
 			}
+			if d <= 0 {
+				return nil, fmt.Errorf("distinct(): duration must be positive")
+			}
 			return &slDistinct{d: &Distinct{dur: d, seen: map[string]time.Time{}, nowFn: cs.nowFn}}, nil
 		}),
 		"dedupe": starlark.NewBuiltin("dedupe", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -188,6 +197,9 @@ func (e *Engine) makeGlobals(cs *compileState, inst *instance) starlark.StringDi
 			d, err := parseDuration(args[0])
 			if err != nil {
 				return nil, err
+			}
+			if d <= 0 {
+				return nil, fmt.Errorf("dedupe(): duration must be positive")
 			}
 			return &slDedupe{d: &Dedupe{dur: d, last: map[string]time.Time{}, nowFn: cs.nowFn}}, nil
 		}),
@@ -204,7 +216,7 @@ func (e *Engine) makeGlobals(cs *compileState, inst *instance) starlark.StringDi
 			if cs.inst == nil {
 				return starlark.None, nil // compile pass
 			}
-			cs.inst.doEmit(stream, data, 1)
+			cs.inst.doEmit(stream, data, cs.inst.curDepth+1)
 			return starlark.None, nil
 		}),
 		"trigger": starlark.NewBuiltin("trigger", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -244,9 +256,13 @@ func (e *Engine) makeGlobals(cs *compileState, inst *instance) starlark.StringDi
 			for i, a := range args {
 				parts[i] = fmt.Sprintf("%v", toGo(a))
 			}
-			if cs.inst != nil && e.hub != nil {
+			if cs.inst != nil && cs.recorder == nil && e.hub != nil {
+				depth := cs.inst.curDepth + 1
+				if depth >= 4 {
+					return starlark.None, nil
+				}
 				stream := "rule." + cs.inst.decl.Name + fmt.Sprintf(".log@%d", cs.inst.decl.Version)
-				e.hub.Publish(envspec.SignalEvent{Stream: stream, Source: "host",
+				e.hub.Publish(envspec.SignalEvent{Stream: stream, Source: "host", Depth: depth,
 					CodeRef: cs.inst.codeRef, Data: map[string]any{"text": joinStr(parts, " ")}})
 			}
 			return starlark.None, nil
@@ -337,11 +353,30 @@ func (in *instance) doTrigger(kind string, data map[string]any, capSpec *Capture
 	now := in.nowFn()
 	if dedupeDur > 0 {
 		in.mu.Lock()
-		if last, ok := in.trigDedupe[kind]; ok && now.Sub(last) < dedupeDur {
+		if len(in.trigDedupe) >= 256 {
+			for k, ent := range in.trigDedupe {
+				if now.Sub(ent.at) >= ent.dur {
+					delete(in.trigDedupe, k)
+				}
+			}
+		}
+		if ent, ok := in.trigDedupe[kind]; ok && now.Sub(ent.at) < dedupeDur {
 			in.mu.Unlock()
 			return
 		}
-		in.trigDedupe[kind] = now
+		if len(in.trigDedupe) >= maxTrigDedupeKeys {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, ent := range in.trigDedupe {
+				if oldestKey == "" || ent.at.Before(oldestAt) {
+					oldestKey, oldestAt = k, ent.at
+				}
+			}
+			if oldestKey != "" {
+				delete(in.trigDedupe, oldestKey)
+			}
+		}
+		in.trigDedupe[kind] = trigDedupeEntry{at: now, dur: dedupeDur}
 		in.mu.Unlock()
 	}
 	in.triggers.Add(1)

@@ -145,10 +145,26 @@ func (d *Adapter) prepareMagisk(ctx context.Context, avdName string, o *envspec.
 	if bytes.Equal(outBytes, stock) {
 		return fmt.Errorf("android: patched ramdisk is byte-identical to stock; patch did not apply")
 	}
-	if err := os.MkdirAll(filepath.Dir(d.magiskRamdiskPath(avdName)), 0o755); err != nil {
+	dst := d.magiskRamdiskPath(avdName)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(d.magiskRamdiskPath(avdName), outBytes, 0o644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "magisk-ramdisk-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(outBytes); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	report("base-avd", fmt.Sprintf("patched ramdisk saved (%d bytes)", len(outBytes)))
@@ -214,11 +230,26 @@ var boundsRe = regexp.MustCompile(`bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"`)
 
 // uiDump returns the current accessibility tree XML.
 func (d *Adapter) uiDump(ctx context.Context, serial string) (string, error) {
-	if _, _, err := d.transport().Run(ctx, serial, "uiautomator dump /sdcard/craggy-ui.xml"); err != nil {
+	dumpCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, code, err := d.transport().Run(dumpCtx, serial, "rm -f /sdcard/craggy-ui.xml; uiautomator dump /sdcard/craggy-ui.xml 2>&1")
+	if err != nil {
 		return "", err
 	}
-	out, _, err := d.transport().Run(ctx, serial, "cat /sdcard/craggy-ui.xml")
-	return out, err
+	if code != 0 || strings.Contains(out, "ERROR:") {
+		return "", fmt.Errorf("uiautomator dump failed (%d): %s", code, strings.TrimSpace(out))
+	}
+	xml, _, err := d.transport().Run(dumpCtx, serial, "cat /sdcard/craggy-ui.xml")
+	return xml, err
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 // tapText taps the centre of the first node whose text contains want.
@@ -277,7 +308,9 @@ func (d *Adapter) grantShellRoot(ctx context.Context, inst *Instance) error {
 	// Launch the manager; tolerate the window manager still warming up.
 	for i := 0; i < 10; i++ {
 		_, _, _ = d.transport().Run(ctx, serial, "monkey -p com.topjohnwu.magisk -c android.intent.category.LAUNCHER 1")
-		time.Sleep(2 * time.Second)
+		if !sleepCtx(ctx, 2*time.Second) {
+			return ctx.Err()
+		}
 		if dump, err := d.uiDump(ctx, serial); err == nil && strings.Contains(dump, "com.topjohnwu.magisk") {
 			break
 		}
@@ -287,12 +320,17 @@ func (d *Adapter) grantShellRoot(ctx context.Context, inst *Instance) error {
 	// the first known element present.
 	deadline := time.Now().Add(4 * time.Minute)
 	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if rootWorks() {
 			return nil
 		}
 		dump, err := d.uiDump(ctx, serial)
 		if err != nil {
-			time.Sleep(time.Second)
+			if !sleepCtx(ctx, time.Second) {
+				return ctx.Err()
+			}
 			continue
 		}
 		magiskTrace("screen: notifications=%v setup=%v grant=%v changelog=%v superuser=%v magiskpkg=%v len=%d",
@@ -303,7 +341,9 @@ func (d *Adapter) grantShellRoot(ctx context.Context, inst *Instance) error {
 		// no longer foreground and must be relaunched.
 		if !strings.Contains(dump, "com.topjohnwu.magisk") {
 			_, _, _ = d.transport().Run(ctx, serial, "monkey -p com.topjohnwu.magisk -c android.intent.category.LAUNCHER 1")
-			time.Sleep(3 * time.Second)
+			if !sleepCtx(ctx, 3*time.Second) {
+				return ctx.Err()
+			}
 			continue
 		}
 		switch {
@@ -314,19 +354,27 @@ func (d *Adapter) grantShellRoot(ctx context.Context, inst *Instance) error {
 			d.tapText(ctx, inst, dump, "t allow")
 		case strings.Contains(dump, "Requires additional setup"):
 			d.tapText(ctx, inst, dump, "OK")
-			time.Sleep(10 * time.Second)
+			if !sleepCtx(ctx, 10*time.Second) {
+				return ctx.Err()
+			}
 		case strings.Contains(dump, "Grant Superuser"):
 			d.tapText(ctx, inst, dump, "com.android.shell")
-			time.Sleep(2 * time.Second)
+			if !sleepCtx(ctx, 2*time.Second) {
+				return ctx.Err()
+			}
 		case strings.Contains(dump, "Changelog") || strings.Contains(dump, "This release brings"):
 			_, _, _ = d.transport().Run(ctx, serial, "input keyevent 4")
 		case strings.Contains(dump, `text="Superuser"`):
 			// Main UI: prefer the + (grant) affordance when present;
 			// otherwise open the Superuser tab.
 			if !d.tapText(ctx, inst, dump, "Superuser") {
-				time.Sleep(time.Second)
+				if !sleepCtx(ctx, time.Second) {
+					return ctx.Err()
+				}
 			}
-			time.Sleep(2 * time.Second)
+			if !sleepCtx(ctx, 2*time.Second) {
+				return ctx.Err()
+			}
 			if dump2, err := d.uiDump(ctx, serial); err == nil {
 				// The grant FAB has no text: a small clickable square
 				// bottom-right ABOVE the nav bar (nav items match a
@@ -363,9 +411,13 @@ func (d *Adapter) grantShellRoot(ctx context.Context, inst *Instance) error {
 					magiskTrace("unknown screen, first text: %q", rest[:j])
 				}
 			}
-			time.Sleep(time.Second)
+			if !sleepCtx(ctx, time.Second) {
+				return ctx.Err()
+			}
 		}
-		time.Sleep(time.Second)
+		if !sleepCtx(ctx, time.Second) {
+			return ctx.Err()
+		}
 	}
 	if rootWorks() {
 		return nil

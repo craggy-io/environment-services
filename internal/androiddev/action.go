@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
+	"github.com/craggy-io/environment-services/internal/adb"
 )
 
 const packageActionLimit = 32 << 10
@@ -89,7 +90,8 @@ func invokePackageAction(ctx context.Context, backend packageActionBackend, acti
 	started := time.Now().UTC()
 	receipt = envspec.PackageActionReceipt{Package: action.Package, Activity: action.Activity,
 		StartedAt: started.Format(time.RFC3339Nano), Before: before}
-	out, code, err := backend.Shell(ctx, fmt.Sprintf("am start -W -f 0x18000000 -n %s/%s --es cmd '%s'", action.Package, action.Activity, encoded))
+	component := adb.Quote([]string{action.Package + "/" + action.Activity})
+	out, code, err := backend.Shell(ctx, fmt.Sprintf("am start -W -f 0x18000000 -n %s --es cmd '%s' 2>&1", component, encoded))
 	if err != nil {
 		return receipt, fmt.Errorf("android: start package action (exit %d): %s: %w", code, strings.TrimSpace(out), err)
 	}
@@ -103,17 +105,28 @@ func invokePackageAction(ctx context.Context, backend packageActionBackend, acti
 	deadline := time.Now().Add(timeout)
 	path := "/data/data/" + action.Package + "/files/craggy-actions/" + nonce + ".json"
 	for {
-		result, _, readErr := backend.RootShell(ctx, "cat "+path+" 2>/dev/null && rm -f "+path)
+		// Only read when the file is non-empty, and remove it only after
+		// verifying the payload is complete valid JSON so a concurrent writer
+		// cannot lose its file to an early `cat && rm -f`.
+		result, _, readErr := backend.RootShell(ctx, "[ -s "+path+" ] && cat "+path+" 2>/dev/null")
 		if readErr != nil {
 			return receipt, fmt.Errorf("android: read package action result: %w", readErr)
 		}
 		result = strings.TrimSpace(result)
 		if result != "" {
-			if len(result) > packageActionLimit || !json.Valid([]byte(result)) {
+			if len(result) > packageActionLimit {
+				_, _, _ = backend.RootShell(ctx, "rm -f "+path)
 				return receipt, fmt.Errorf("android: package action returned invalid or oversized JSON")
 			}
-			receipt.Result = append(json.RawMessage(nil), result...)
-			break
+			if json.Valid([]byte(result)) {
+				_, _, _ = backend.RootShell(ctx, "rm -f "+path)
+				receipt.Result = append(json.RawMessage(nil), result...)
+				break
+			}
+			if time.Now().After(deadline) {
+				_, _, _ = backend.RootShell(ctx, "rm -f "+path)
+				return receipt, fmt.Errorf("android: package action returned invalid or oversized JSON")
+			}
 		}
 		if time.Now().After(deadline) {
 			return receipt, fmt.Errorf("android: package action wrote no result within %s", timeout)

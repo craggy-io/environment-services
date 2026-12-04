@@ -70,7 +70,19 @@ func TestBuildDigestPackageLevel(t *testing.T) {
 func openTestManager(t *testing.T) *environments.Manager {
 	t.Helper()
 	ctx := context.Background()
-	mgr, err := environments.Open(ctx, environments.Config{Dir: t.TempDir(), ManagerID: "mgr_test"})
+	mgr, err := environments.Open(ctx, environments.Config{
+		Dir:       t.TempDir(),
+		ManagerID: "mgr_test",
+		HostSampler: func() (envspec.HostSnapshot, error) {
+			return envspec.HostSnapshot{
+				Time:       time.Now(),
+				CPUs:       8,
+				MemTotalMB: 16384,
+				MemFreeMB:  12288,
+				DiskFreeMB: map[string]int64{},
+			}, nil
+		},
+	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

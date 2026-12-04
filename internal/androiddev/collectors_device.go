@@ -12,12 +12,14 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/craggy-io/environment-services/envspec"
+	"github.com/craggy-io/environment-services/internal/adb"
 	"github.com/craggy-io/environment-services/internal/signalcore"
 )
 
@@ -28,7 +30,8 @@ import (
 // u32 logID, u32 uid, then payload: priority byte, tag\0, message\0.
 func parseLogcatBinary(r io.Reader, fn func(envspec.LogLine, time.Time)) error {
 	br := bufio.NewReader(r)
-	hdr := make([]byte, 28)
+	hdr := make([]byte, 256)
+	payload := make([]byte, 0, 4096)
 	for {
 		if _, err := io.ReadFull(br, hdr[:4]); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
@@ -48,7 +51,11 @@ func parseLogcatBinary(r io.Reader, fn func(envspec.LogLine, time.Time)) error {
 		tid := int(int32(binary.LittleEndian.Uint32(hdr[8:12])))
 		sec := binary.LittleEndian.Uint32(hdr[12:16])
 		nsec := binary.LittleEndian.Uint32(hdr[16:20])
-		payload := make([]byte, payloadLen)
+		if cap(payload) < payloadLen {
+			payload = make([]byte, payloadLen)
+		} else {
+			payload = payload[:payloadLen]
+		}
 		if _, err := io.ReadFull(br, payload); err != nil {
 			return err
 		}
@@ -114,13 +121,14 @@ func (l *logcatCollector) Run(ctx context.Context, params json.RawMessage, out s
 	// Device→host clock offset for timestamps.
 	offset := sampleClockOffset(ctx, e)
 	client, serial := e.tr, e.cfg.Serial
-	args := "logcat -B"
+	argv := []string{"logcat", "-B"}
 	if p.Buffer != "" {
-		args += " -b " + p.Buffer
+		argv = append(argv, "-b", p.Buffer)
 	}
 	if p.Filter != "" {
-		args += " " + p.Filter
+		argv = append(argv, strings.Fields(p.Filter)...)
 	}
+	args := adb.Quote(argv)
 	// Run once: when the stream ends while ctx lives, that is the
 	// failure core restarts from (no collector-local retry loop).
 	rc, closeFn, err := client.ExecOut(ctx, serial, args, nil)
@@ -143,17 +151,20 @@ func (l *logcatCollector) Run(ctx context.Context, params json.RawMessage, out s
 func sampleClockOffset(ctx context.Context, e *Device) time.Duration {
 	client, serial := e.tr, e.cfg.Serial
 	before := time.Now()
-	out, _, err := client.Run(ctx, serial, "date +%s")
+	out, _, err := client.Run(ctx, serial, "date +%s%3N 2>/dev/null || date +%s")
 	after := time.Now()
 	if err != nil {
 		return 0
 	}
-	sec, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
-	if err != nil {
-		return 0
-	}
+	s := strings.TrimSpace(out)
 	mid := before.Add(after.Sub(before) / 2)
-	return mid.Sub(time.Unix(sec, 0))
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n > 1e12 {
+			return mid.Sub(time.UnixMilli(n))
+		}
+		return mid.Sub(time.Unix(n, 0))
+	}
+	return 0
 }
 
 // --- android.proc@1 ---
@@ -191,7 +202,10 @@ func (a *procCollector) Run(ctx context.Context, params json.RawMessage, out sig
 		if cur := psSnapshot(ctx, e); cur != nil {
 			if prev != nil {
 				for pid, name := range cur {
-					if _, ok := prev[pid]; !ok {
+					prevName, ok := prev[pid]
+					// Also treat zygote `<pre-initialized>` -> app package rename on
+					// the same PID as a package start so fast app launches aren't missed.
+					if !ok || (packageOf(prevName) == "" && packageOf(name) != "") {
 						out.Emit(envspec.SignalEvent{Stream: envspec.StreamAndroidProc, Data: envspec.ProcEvent{Event: "start", PID: pid, Name: name, Package: packageOf(name)}})
 						if noteStart != nil {
 							if pkg := packageOf(name); pkg != "" {
@@ -234,8 +248,9 @@ func psSnapshot(ctx context.Context, e *Device) map[int]string {
 	if err != nil {
 		return nil
 	}
+	stderr := collectStderr(proc.Stderr)
 	out := map[int]string{}
-	_ = readLines(ctx, proc.Stdout, func(line string) {
+	rerr := readLines(ctx, proc.Stdout, func(line string) {
 		f := strings.Fields(line)
 		if len(f) >= 2 {
 			if pid, err := strconv.Atoi(f[0]); err == nil {
@@ -243,8 +258,12 @@ func psSnapshot(ctx context.Context, e *Device) map[int]string {
 			}
 		}
 	})
-	_, _ = proc.Wait()
-	if len(out) == 0 {
+	if rerr != nil {
+		_ = proc.Kill()
+	}
+	code, werr := proc.Wait()
+	_ = stderr()
+	if werr != nil || code != 0 || len(out) == 0 {
 		return nil
 	}
 	return out
@@ -309,14 +328,22 @@ func packageSet(ctx context.Context, e *Device) map[string]bool {
 	if err != nil {
 		return nil
 	}
+	stderr := collectStderr(proc.Stderr)
 	out := map[string]bool{}
-	_ = readLines(ctx, proc.Stdout, func(line string) {
+	rerr := readLines(ctx, proc.Stdout, func(line string) {
 		p := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "package:"))
 		if p != "" {
 			out[p] = true
 		}
 	})
-	_, _ = proc.Wait()
+	if rerr != nil {
+		_ = proc.Kill()
+	}
+	code, werr := proc.Wait()
+	_ = stderr()
+	if werr != nil || code != 0 || len(out) == 0 {
+		return nil
+	}
 	return out
 }
 
@@ -369,9 +396,11 @@ func (a *crashCollector) Run(ctx context.Context, params json.RawMessage, out si
 	// Crash buffer (text form is fine here; the logcat collector owns -B).
 	// If it dies while ctx lives, the run fails and core restarts the
 	// collector (no collector-local retry loop).
+	bufCtx, bufCancel := context.WithCancel(ctx)
+	defer bufCancel()
 	bufErr := make(chan error, 1)
 	go func() {
-		bufErr <- guestExecLines(ctx, e, "logcat -b crash -v brief", func(line string) {
+		bufErr <- guestExecLines(bufCtx, e, "logcat -b crash -v brief", func(line string) {
 			ev := parseCrashLine(line)
 			ev.BootID = w.bootID()
 			w.emit(ev)
@@ -382,6 +411,8 @@ func (a *crashCollector) Run(ctx context.Context, params json.RawMessage, out si
 	for {
 		select {
 		case <-ctx.Done():
+			bufCancel()
+			<-bufErr
 			return nil
 		case err := <-bufErr:
 			if err == nil {
@@ -747,14 +778,22 @@ func readPrefix(r io.Reader, max int) ([]byte, error) {
 }
 
 // collectStderr drains r in the background, keeping its first 4 KiB;
-// the returned func waits for the drain and yields the trimmed text.
+// the returned func waits for the drain and yields the trimmed text
+// (safe to call multiple times).
 func collectStderr(r io.Reader) func() string {
 	ch := make(chan []byte, 1)
 	go func() {
 		b, _ := readPrefix(r, 4<<10)
 		ch <- b
 	}()
-	return func() string { return strings.TrimSpace(string(<-ch)) }
+	var once sync.Once
+	var text string
+	return func() string {
+		once.Do(func() {
+			text = strings.TrimSpace(string(<-ch))
+		})
+		return text
+	}
 }
 
 // exitStatusError is nil for a clean exit; otherwise it names the wait

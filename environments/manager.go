@@ -21,7 +21,13 @@ func (m *Manager) Close(ctx context.Context, mode ShutdownMode) error {
 			cm = core.ShutdownDrain
 		}
 		m.closeErr = m.core.Close(ctx, cm)
+		if m.rules != nil {
+			m.rules.Close()
+		}
 		m.hub.Close()
+		if m.rec != nil {
+			_ = m.rec.Flush()
+		}
 		m.cancelMon()
 	})
 	return m.closeErr

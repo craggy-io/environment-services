@@ -11,6 +11,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
@@ -91,7 +92,20 @@ func (p fridaParams) validate() error {
 	return nil
 }
 
+var (
+	fridaPyMu      sync.Mutex
+	fridaPyPath    string
+	fridaPyChecked time.Time
+)
+
 func fridaPython(ctx context.Context) (string, error) {
+	fridaPyMu.Lock()
+	if fridaPyPath != "" && time.Since(fridaPyChecked) < 5*time.Minute {
+		p := fridaPyPath
+		fridaPyMu.Unlock()
+		return p, nil
+	}
+	fridaPyMu.Unlock()
 	for _, name := range []string{"python", "python3"} {
 		bin, err := exec.LookPath(name)
 		if err != nil {
@@ -101,6 +115,10 @@ func fridaPython(ctx context.Context) (string, error) {
 		err = exec.CommandContext(probe, bin, "-c", "import frida, frida_tools").Run()
 		cancel()
 		if err == nil {
+			fridaPyMu.Lock()
+			fridaPyPath = bin
+			fridaPyChecked = time.Now()
+			fridaPyMu.Unlock()
 			return bin, nil
 		}
 	}
@@ -117,7 +135,7 @@ func (f *fridaCollector) Run(ctx context.Context, params json.RawMessage, out si
 		return err
 	}
 	if p.Port == 0 {
-		p.Port = 27042
+		p.Port = fridaPort(e.cfg.Frida)
 	}
 	python, err := fridaPython(ctx)
 	if err != nil {
@@ -166,7 +184,11 @@ func runFridaSession(ctx context.Context, python string, p fridaParams, out sign
 		_ = cmd.Wait()
 		return err
 	}
-	streamErr := readFridaSession(stdout, out)
+	streamErr := readFridaSession(stdout, out, func() {
+		// Bound how long the helper may hang in finally: session.detach()
+		// after reporting collector_error before we kill it.
+		time.AfterFunc(3*time.Second, func() { _ = cmd.Process.Kill() })
+	})
 	if streamErr != nil {
 		_ = cmd.Process.Kill()
 	}
@@ -183,8 +205,9 @@ func runFridaSession(ctx context.Context, python string, p fridaParams, out sign
 	return fmt.Errorf("android.frida: session ended before cancellation")
 }
 
-func readFridaSession(r io.Reader, out signalcore.Emitter) error {
+func readFridaSession(r io.Reader, out signalcore.Emitter, onCollectorError ...func()) error {
 	var failure error
+	var errorOnce sync.Once
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
@@ -208,6 +231,13 @@ func readFridaSession(r io.Reader, out signalcore.Emitter) error {
 			// Drain through EOF so the helper can detach and kill an unresumed
 			// spawn before the caller reaps it. A failure never becomes silence.
 			failure = fmt.Errorf("android.frida: %s", data.Error)
+			errorOnce.Do(func() {
+				for _, fn := range onCollectorError {
+					if fn != nil {
+						fn()
+					}
+				}
+			})
 		}
 	}
 	return errors.Join(failure, sc.Err())

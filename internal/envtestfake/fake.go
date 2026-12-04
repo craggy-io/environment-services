@@ -263,7 +263,7 @@ func (a *Created) Observe(ctx context.Context, op adapter.OpContext, ref adapter
 	if sc.DiscoverErr != nil {
 		return adapter.Observation{Ref: ref, Presence: adapter.Unknown, Detail: sc.DiscoverErr.Error()}, nil
 	}
-	r := a.World.resources[ref.Name]
+	r := a.World.Get(ref.Name)
 	if r == nil {
 		return adapter.Observation{Ref: ref, Presence: adapter.Absent}, nil
 	}

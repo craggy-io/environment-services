@@ -27,25 +27,54 @@ type Handle struct {
 	// borrowJob, when set, authorises via a live borrow instead of the
 	// holder lease (managed-service borrowers).
 	borrowJob string
+
+	// allowAcquiring permits internal credential account injectors to use a
+	// handle while the environment is still in the acquiring barrier.
+	allowAcquiring bool
 }
 
 var _ envspec.Handle = Handle{}
 
-// checkHandle is the one epoch fence for Exec/Push/Pull/Release/
-// RenewLease/device access. RequirePresent rejects acquiring envs for
-// data-plane ops. There is no renew-on-use: checking never extends.
+// checkHandle is the one epoch fence for Exec/Push/Pull/Snapshot/Stat/ListFS/
+// Manifest/Reset/device access. It enforces present phase & desired state
+// (unless h.allowAcquiring is set for internal credential injection). There is
+// no renew-on-use: checking never extends.
 func (m *Manager) checkHandle(h Handle) (store.Env, *runtimeEnv, error) {
-	e, err := m.freshEnv(h.EnvID)
+	e, err := m.checkHandleLease(h)
 	if err != nil {
 		return e, nil, err
 	}
+	if e.Desired != store.DesiredPresent {
+		return e, nil, fmt.Errorf("%w: environment %s is %s", ErrStaleHandle, h.EnvID, e.Phase)
+	}
+	if e.Phase != envspec.StatePresent && !(h.allowAcquiring && e.Phase == envspec.StateAcquiring) {
+		if e.Phase == envspec.StateAcquiring {
+			return e, nil, fmt.Errorf("%w: environment %s is %s", envspec.ErrNotReady, h.EnvID, e.Phase)
+		}
+		return e, nil, fmt.Errorf("%w: environment %s is %s", ErrStaleHandle, h.EnvID, e.Phase)
+	}
+	r := m.refreshRuntimeEnv(h.EnvID)
+	if r == nil || r.generation != h.Generation {
+		return e, nil, fmt.Errorf("%w: environment %s not running under this manager", ErrEnvironmentLost, h.EnvID)
+	}
+	return e, r, nil
+}
+
+// checkHandleLease verifies generation and lease/borrow authority without
+// requiring StatePresent (used by Release so a holder can release an acquiring
+// or retry a releasing env).
+func (m *Manager) checkHandleLease(h Handle) (store.Env, error) {
+	e, err := m.freshEnv(h.EnvID)
+	if err != nil {
+		return e, err
+	}
 	if e.Generation != h.Generation {
-		return e, nil, fmt.Errorf("%w: generation %d, env is %d", ErrStaleHandle, h.Generation, e.Generation)
+		return e, fmt.Errorf("%w: generation %d, env is %d", ErrStaleHandle, h.Generation, e.Generation)
 	}
 	if h.borrowJob != "" {
 		bs, berr := m.store.Borrows(h.EnvID)
 		if berr != nil {
-			return e, nil, berr
+			return e, berr
 		}
 		live := false
 		for _, b := range bs {
@@ -54,25 +83,21 @@ func (m *Manager) checkHandle(h Handle) (store.Env, *runtimeEnv, error) {
 			}
 		}
 		if !live {
-			return e, nil, fmt.Errorf("%w: borrow %s not live", ErrStaleHandle, h.borrowJob)
+			return e, fmt.Errorf("%w: borrow %s not live", ErrStaleHandle, h.borrowJob)
 		}
 	} else {
 		lease, lerr := m.store.GetLease(h.EnvID)
 		if lerr != nil {
-			return e, nil, lerr
+			return e, lerr
 		}
 		if lease.State != store.LeaseHeld || lease.LeaseID != h.LeaseID || lease.Epoch != h.Epoch {
-			return e, nil, fmt.Errorf("%w: lease %s epoch %d not held", ErrStaleHandle, h.LeaseID, h.Epoch)
+			return e, fmt.Errorf("%w: lease %s epoch %d not held", ErrStaleHandle, h.LeaseID, h.Epoch)
 		}
-		if !lease.Expires.IsZero() && m.now().After(lease.Expires) {
-			return e, nil, fmt.Errorf("%w: lease expired", ErrStaleHandle)
+		if !lease.Expires.IsZero() && !m.now().Before(lease.Expires) {
+			return e, fmt.Errorf("%w: lease expired", ErrStaleHandle)
 		}
 	}
-	r := m.refreshRuntimeEnv(h.EnvID)
-	if r == nil || r.generation != h.Generation {
-		return e, nil, fmt.Errorf("%w: environment %s not running under this manager", ErrEnvironmentLost, h.EnvID)
-	}
-	return e, r, nil
+	return e, nil
 }
 
 func (h Handle) ID() string { return h.EnvID }
@@ -102,11 +127,73 @@ func operationError(ctx context.Context, err error) error {
 
 const inlineCap = 64 << 10
 
-func tailOf(b []byte) []byte {
-	if len(b) <= inlineCap {
-		return b
+// tailBuffer is an io.Writer retaining at most cap trailing bytes in a bounded
+// ring buffer, avoiding unbounded memory growth on chatty commands.
+type tailBuffer struct {
+	buf  []byte
+	cap  int
+	pos  int
+	full bool
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if t.cap <= 0 || n == 0 {
+		return n, nil
 	}
-	return b[len(b)-inlineCap:]
+	if !t.full {
+		if len(t.buf)+n <= t.cap {
+			t.buf = append(t.buf, p...)
+			if len(t.buf) == t.cap {
+				t.pos = 0
+				t.full = true
+			}
+			return n, nil
+		}
+		ring := make([]byte, t.cap)
+		if n >= t.cap {
+			copy(ring, p[n-t.cap:])
+		} else {
+			keep := t.cap - n
+			copy(ring, t.buf[len(t.buf)-keep:])
+			copy(ring[keep:], p)
+		}
+		t.buf = ring
+		t.pos = 0
+		t.full = true
+		return n, nil
+	}
+	if n >= t.cap {
+		copy(t.buf, p[n-t.cap:])
+		t.pos = 0
+		return n, nil
+	}
+	first := t.cap - t.pos
+	if n <= first {
+		copy(t.buf[t.pos:], p)
+		t.pos += n
+		if t.pos == t.cap {
+			t.pos = 0
+		}
+		return n, nil
+	}
+	copy(t.buf[t.pos:], p[:first])
+	copy(t.buf, p[first:])
+	t.pos = n - first
+	return n, nil
+}
+
+func (t *tailBuffer) Bytes() []byte {
+	if !t.full {
+		if len(t.buf) == 0 {
+			return nil
+		}
+		return append([]byte(nil), t.buf...)
+	}
+	out := make([]byte, t.cap)
+	n := copy(out, t.buf[t.pos:])
+	copy(out[n:], t.buf[:t.pos])
+	return out
 }
 
 // execProcess starts one streaming command against a checked runtime,
@@ -157,14 +244,16 @@ func (m *Manager) teeProcess(e store.Env, p *adapter.Process, procID string, don
 			for {
 				n, err := rd.Read(buf)
 				if n > 0 {
-					chunk := append([]byte(nil), buf[:n]...)
 					if m.cfg.Signals != nil {
+						chunk := append([]byte(nil), buf[:n]...)
 						m.cfg.Signals.Publish(envspec.SignalEvent{
 							Stream: envspec.StreamEnvProcess, Source: e.ID, Collector: procID,
 							Data: envspec.ProcessData{Proc: procID, Stream: stream, Text: string(chunk)},
 						})
+						_, _ = pw.Write(chunk)
+					} else {
+						_, _ = pw.Write(buf[:n])
 					}
-					_, _ = pw.Write(chunk)
 				}
 				if err != nil {
 					if errors.Is(err, io.EOF) {
@@ -203,13 +292,14 @@ func (m *Manager) execCapture(ctx context.Context, e store.Env, r *runtimeEnv, c
 	if err != nil {
 		return nil, nil, -1, err
 	}
-	var outBuf, errBuf bytes.Buffer
+	outBuf := tailBuffer{cap: inlineCap}
+	errBuf := tailBuffer{cap: inlineCap}
 	done := make(chan struct{}, 2)
 	for _, s := range []struct {
 		r io.Reader
-		w *bytes.Buffer
+		w *tailBuffer
 	}{{p.Stdout, &outBuf}, {p.Stderr, &errBuf}} {
-		go func(rd io.Reader, w *bytes.Buffer) {
+		go func(rd io.Reader, w *tailBuffer) {
 			if rd != nil {
 				_, _ = io.Copy(w, rd)
 			}
@@ -219,7 +309,7 @@ func (m *Manager) execCapture(ctx context.Context, e store.Env, r *runtimeEnv, c
 	exit, err := p.Wait()
 	<-done
 	<-done
-	return tailOf(outBuf.Bytes()), tailOf(errBuf.Bytes()), exit, err
+	return outBuf.Bytes(), errBuf.Bytes(), exit, err
 }
 
 // Exec implements envspec.Handle.
@@ -286,16 +376,25 @@ func (m *Manager) deltaPush(ctx context.Context, e store.Env, r *runtimeEnv, tr 
 	for _, e2 := range send {
 		only[e2.Path] = true
 	}
+	writeOpts := o
+	if len(del) > 0 {
+		var body bytes.Buffer
+		for _, d := range del {
+			body.WriteString(d + "\n")
+		}
+		extra := make(map[string][]byte, len(o.ExtraFiles)+1)
+		for k, v := range o.ExtraFiles {
+			extra[k] = v
+		}
+		extra[xfer.DeleteListName] = body.Bytes()
+		writeOpts.ExtraFiles = extra
+	}
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 	var st envspec.TransferStats
 	go func() {
 		var err error
-		st, err = xfer.WriteTarSubset(ctx, src, only, pw, o)
-		if err == nil && len(del) > 0 {
-			// Deletions travel as the delete-list entry in a second tar.
-			err = writeDeleteList(pw, del)
-		}
+		st, err = xfer.WriteTarSubset(ctx, src, only, pw, writeOpts)
 		_ = pw.CloseWithError(err)
 		errCh <- err
 	}()
@@ -306,16 +405,6 @@ func (m *Manager) deltaPush(ctx context.Context, e store.Env, r *runtimeEnv, tr 
 	}
 	st.Skipped = int64(len(srcMan) - len(send))
 	return st, perr, true
-}
-
-func writeDeleteList(w io.Writer, del []string) error {
-	var body bytes.Buffer
-	for _, d := range del {
-		body.WriteString(d + "\n")
-	}
-	src := xfer.SingleFileSource(xfer.DeleteListName, body.Bytes())
-	_, err := xfer.WriteTar(context.Background(), src, w, xfer.Options{})
-	return err
 }
 
 // pull reads a tree out of an env into a Sink.
@@ -393,7 +482,7 @@ func (h Handle) Release(ctx context.Context) error {
 	if h.borrowJob != "" {
 		return fmt.Errorf("%w: borrowers cannot release the environment", envspec.ErrConflict)
 	}
-	if _, _, err := h.m.checkHandle(h); err != nil {
+	if _, err := h.m.checkHandleLease(h); err != nil {
 		// A stale handle's Release is a no-op success for terminal envs,
 		// an error while someone else holds it.
 		if e, ferr := h.m.freshEnv(h.EnvID); ferr == nil && e.Phase.Terminal() {
@@ -427,7 +516,9 @@ func (m *Manager) Snapshot(ctx context.Context, h Handle, name string) error {
 	if !ok {
 		return fmt.Errorf("%w: snapshots on %s", adapter.ErrUnsupported, e.Kind)
 	}
-	return sn.Save(ctx, adapter.OpContext{EnvID: e.ID, Generation: e.Generation}, name)
+	opCtx, done := r.operationContext(ctx)
+	defer done()
+	return operationError(opCtx, sn.Save(opCtx, adapter.OpContext{EnvID: e.ID, Generation: e.Generation}, name))
 }
 
 func (m *Manager) Restore(ctx context.Context, h Handle, name string) error {
@@ -439,7 +530,9 @@ func (m *Manager) Restore(ctx context.Context, h Handle, name string) error {
 	if !ok {
 		return fmt.Errorf("%w: snapshots on %s", adapter.ErrUnsupported, e.Kind)
 	}
-	return sn.Load(ctx, adapter.OpContext{EnvID: e.ID, Generation: e.Generation}, name)
+	opCtx, done := r.operationContext(ctx)
+	defer done()
+	return operationError(opCtx, sn.Load(opCtx, adapter.OpContext{EnvID: e.ID, Generation: e.Generation}, name))
 }
 
 func (m *Manager) Snapshots(ctx context.Context, h Handle) ([]string, error) {
@@ -451,7 +544,10 @@ func (m *Manager) Snapshots(ctx context.Context, h Handle) ([]string, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: snapshots on %s", adapter.ErrUnsupported, e.Kind)
 	}
-	return sn.Snapshots(ctx, adapter.OpContext{EnvID: e.ID, Generation: e.Generation})
+	opCtx, done := r.operationContext(ctx)
+	defer done()
+	snaps, serr := sn.Snapshots(opCtx, adapter.OpContext{EnvID: e.ID, Generation: e.Generation})
+	return snaps, operationError(opCtx, serr)
 }
 
 // Stat/List over a checked handle.
@@ -460,9 +556,12 @@ func (m *Manager) Stat(ctx context.Context, h Handle, path string) (envspec.Entr
 	if err != nil {
 		return envspec.Entry{}, err
 	}
+	opCtx, done := r.operationContext(ctx)
+	defer done()
 	oc := adapter.OpContext{EnvID: e.ID, Generation: e.Generation}
 	if lf, ok := r.inst.(adapter.FSLister); ok {
-		return lf.StatFS(ctx, oc, path)
+		entry, serr := lf.StatFS(opCtx, oc, path)
+		return entry, operationError(opCtx, serr)
 	}
 	return envspec.Entry{}, fmt.Errorf("%w: stat on %s", adapter.ErrUnsupported, e.Kind)
 }
@@ -472,16 +571,25 @@ func (m *Manager) ListFS(ctx context.Context, h Handle, path string, recursive b
 	if err != nil {
 		return nil, err
 	}
+	opCtx, done := r.operationContext(ctx)
+	defer done()
 	oc := adapter.OpContext{EnvID: e.ID, Generation: e.Generation}
 	if lf, ok := r.inst.(adapter.FSLister); ok && !recursive {
-		return lf.ListFS(ctx, oc, path)
+		entries, lerr := lf.ListFS(opCtx, oc, path)
+		if lerr != nil {
+			return nil, operationError(opCtx, lerr)
+		}
+		if limit > 0 && len(entries) > limit {
+			entries = entries[:limit]
+		}
+		return entries, nil
 	}
-	man, merr, ok := m.manifestOf(ctx, e, r, path)
+	man, merr, ok := m.manifestOf(opCtx, e, r, path)
 	if !ok {
 		return nil, fmt.Errorf("%w: list on %s", adapter.ErrUnsupported, e.Kind)
 	}
 	if merr != nil {
-		return nil, merr
+		return nil, operationError(opCtx, merr)
 	}
 	if limit > 0 && len(man) > limit {
 		man = man[:limit]
@@ -495,9 +603,11 @@ func (m *Manager) Manifest(ctx context.Context, h Handle, root string) ([]envspe
 	if err != nil {
 		return nil, err
 	}
-	man, merr, ok := m.manifestOf(ctx, e, r, root)
+	opCtx, done := r.operationContext(ctx)
+	defer done()
+	man, merr, ok := m.manifestOf(opCtx, e, r, root)
 	if !ok {
 		return nil, fmt.Errorf("%w: manifest on %s", adapter.ErrUnsupported, e.Kind)
 	}
-	return man, merr
+	return man, operationError(opCtx, merr)
 }

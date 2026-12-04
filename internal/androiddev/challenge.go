@@ -53,9 +53,14 @@ func (c *Challenge[R]) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		c.err = c.srv.Shutdown(ctx)
+		if c.err != nil {
+			_ = c.srv.Close()
+		}
 		select {
 		case <-c.done:
 		case <-ctx.Done():
+			_ = c.srv.Close()
+			<-c.done
 			if c.err == nil {
 				c.err = ctx.Err()
 			}
@@ -94,8 +99,14 @@ func listenChallenge(advertise string) (net.Listener, string, error) {
 		advertise = envspec.ChallengeHostAlias
 	}
 	addr := "0.0.0.0:0"
-	if ip := net.ParseIP(advertise); advertise == envspec.ChallengeHostAlias || (ip != nil && ip.IsLoopback()) {
+	if ip := net.ParseIP(advertise); advertise == envspec.ChallengeHostAlias {
 		addr = "127.0.0.1:0"
+	} else if ip != nil && ip.IsLoopback() {
+		if ip.To4() == nil {
+			addr = "[::1]:0"
+		} else {
+			addr = "127.0.0.1:0"
+		}
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -187,19 +198,44 @@ func (d *Device) StartTLSChallenge(ctx context.Context, opts envspec.TLSChalleng
 		response = []byte("craggy tls challenge\n")
 	}
 	var sessions observed[envspec.TLSSession]
+	var seenMu sync.Mutex
+	seenConns := map[net.Conn]struct{}{}
+	recordSession := func(conn net.Conn) {
+		tc, ok := conn.(*tls.Conn)
+		if !ok {
+			return
+		}
+		cs := tc.ConnectionState()
+		if !cs.HandshakeComplete {
+			return
+		}
+		seenMu.Lock()
+		if _, dup := seenConns[conn]; dup {
+			seenMu.Unlock()
+			return
+		}
+		seenConns[conn] = struct{}{}
+		seenMu.Unlock()
+		sessions.add(envspec.TLSSession{At: nowStamp(), RemoteAddr: conn.RemoteAddr().String(),
+			Version: cs.Version, CipherSuite: cs.CipherSuite})
+	}
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write(response)
 		}),
 		ConnState: func(conn net.Conn, state http.ConnState) {
-			tc, ok := conn.(*tls.Conn)
-			if state != http.StateActive || !ok {
-				return
+			switch state {
+			case http.StateActive:
+				recordSession(conn)
+			case http.StateClosed, http.StateHijacked:
+				// Also captures raw TLS handshakes where the client closed
+				// without sending an HTTP request.
+				recordSession(conn)
+				seenMu.Lock()
+				delete(seenConns, conn)
+				seenMu.Unlock()
 			}
-			cs := tc.ConnectionState()
-			sessions.add(envspec.TLSSession{At: nowStamp(), RemoteAddr: conn.RemoteAddr().String(),
-				Version: cs.Version, CipherSuite: cs.CipherSuite})
 		}}
 	tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
 	return serveChallenge(ctx, d, tlsLn, srv, base.URL, func() envspec.TLSChallengeReceipt {

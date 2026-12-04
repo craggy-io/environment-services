@@ -192,6 +192,9 @@ func (s *set) operation(ctx context.Context, capID, durableID, envID string, inp
 // owner id or by session. There is no cross-owner borrow override —
 // foreign environments are deliberately indistinguishable from gone.
 func (s *set) envOwned(ctx context.Context, id string) (envspec.Info, envspec.Owner, error) {
+	if err := requireManager(s); err != nil {
+		return envspec.Info{}, envspec.Owner{}, err
+	}
 	owner, err := s.owner(ctx)
 	if err != nil {
 		return envspec.Info{}, owner, err

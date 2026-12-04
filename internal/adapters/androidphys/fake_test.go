@@ -3,7 +3,6 @@ package androidphys
 import (
 	"context"
 	"io"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,14 +121,11 @@ func (f *fakePhysTransport) Version(ctx context.Context) (string, error) {
 
 // fridaTestVersion is the version test frida options must request:
 // the probe (correctly) reports a mismatch when the requested
-// version differs from the host frida client, so tests follow it.
+// version differs from the host frida client (CLI or Python), so tests
+// follow the same detection path.
 func fridaTestVersion() string {
-	if bin, err := exec.LookPath("frida"); err == nil {
-		if out, err := exec.Command(bin, "--version").Output(); err == nil {
-			if v := strings.TrimSpace(string(out)); v != "" {
-				return v
-			}
-		}
+	if v := androiddev.HostFridaVersion(); v != "" {
+		return v
 	}
 	return "9.9.9"
 }

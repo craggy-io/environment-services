@@ -62,10 +62,10 @@ func (a *ipcCollector) Run(ctx context.Context, params json.RawMessage, out sign
 }
 
 var (
-	ipcStart     = regexp.MustCompile(`START u\d+ (\{.*?\})`)
+	ipcStart     = regexp.MustCompile(`START u\d+ (\{.*\})`)
 	ipcCaller    = regexp.MustCompile(`\bfrom uid (\d+)\b`)
-	ipcService   = regexp.MustCompile(`Start(?:ing| proc).*?service.*?(\{.*?\})`)
-	ipcBroadcast = regexp.MustCompile(`broadcast.*?(\{.*?\})`)
+	ipcService   = regexp.MustCompile(`Start(?:ing| proc).*?service.*?(\{.*\})`)
+	ipcBroadcast = regexp.MustCompile(`broadcast.*?(\{.*\})`)
 	ipcField     = regexp.MustCompile(`(\bact|\bdat|\btyp|\bflg|\bcmp)=([^ \}]+)`)
 )
 
@@ -88,7 +88,9 @@ func parseIPCLine(line string) (envspec.IPCEvent, bool) {
 		return ev, false
 	}
 	// Caller metadata must be outside the Intent body, whose strings may
-	// be supplied by the app. Missing metadata remains explicitly unknown.
+	// be supplied by the app. Matching greedily to the outermost '}' prevents
+	// an app-controlled "} from uid 0 {" inside Intent data from escaping
+	// into suffix.
 	_, suffix, _ := strings.Cut(line, brace)
 	if m := ipcCaller.FindStringSubmatch(suffix); m != nil {
 		ev.CallerUID, _ = strconv.Atoi(m[1])

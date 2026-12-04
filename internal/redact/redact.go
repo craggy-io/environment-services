@@ -6,12 +6,13 @@ package redact
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
-	"maps"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Secret wraps a credential value. All formatting prints "[redacted]". It
@@ -38,10 +39,11 @@ func (s Secret) Reveal() string { return s.v }
 // matched only as whole payload fields, never as substrings. It knows only what it is told: Hold when a credential is
 // redeemed for a holder, Forget when the holder is gone.
 type Redactor struct {
-	mu       sync.RWMutex
-	held     map[string]map[string]map[string]Secret // holder -> cred -> field
-	ac       *aho
-	patterns []pattern
+	hasSecrets atomic.Bool
+	mu         sync.RWMutex
+	held       map[string]map[string]map[string]map[string]struct{} // holder -> cred -> field -> values
+	ac         *aho
+	patterns   []pattern
 	// shorts holds sub-6-byte values by exact value: too short for
 	// substring matching (they would redact half of any output), but a
 	// payload field that is exactly the secret is still scrubbed.
@@ -54,17 +56,32 @@ type pattern struct {
 }
 
 // New returns a redactor that matches nothing yet.
-func New() *Redactor { return &Redactor{held: map[string]map[string]map[string]Secret{}} }
+func New() *Redactor {
+	return &Redactor{held: map[string]map[string]map[string]map[string]struct{}{}}
+}
 
 // Hold makes the redactor match a credential's secret fields for as long
-// as holder has it.
+// as holder has it. Subsequent calls for the same (holder, cred) merge
+// additional fields and values (e.g. rotating TOTP or one-time backup codes)
+// rather than forgetting previously redeemed ones.
 func (r *Redactor) Hold(holder, cred string, secret map[string]Secret) {
+	if len(secret) == 0 {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.held[holder] == nil {
-		r.held[holder] = map[string]map[string]Secret{}
+		r.held[holder] = map[string]map[string]map[string]struct{}{}
 	}
-	r.held[holder][cred] = maps.Clone(secret)
+	if r.held[holder][cred] == nil {
+		r.held[holder][cred] = map[string]map[string]struct{}{}
+	}
+	for field, s := range secret {
+		if r.held[holder][cred][field] == nil {
+			r.held[holder][cred][field] = map[string]struct{}{}
+		}
+		r.held[holder][cred][field][s.v] = struct{}{}
+	}
 	r.rebuild()
 }
 
@@ -87,24 +104,29 @@ func (r *Redactor) rebuild() {
 	shorts := map[string]string{}
 	for _, creds := range r.held {
 		for cred, fields := range creds {
-			for field, s := range fields {
-				val := s.v
+			for field, vals := range fields {
 				tag := "[secret:" + cred + "/" + field + "]"
-				if len(val) < 6 {
-					if val != "" {
-						shorts[val] = tag
+				for val := range vals {
+					if len(val) < 6 {
+						if val != "" {
+							shorts[val] = tag
+						}
+						continue
 					}
-					continue
-				}
-				for _, form := range []string{
-					val,
-					base64.StdEncoding.EncodeToString([]byte(val)),
-					base64.RawStdEncoding.EncodeToString([]byte(val)),
-					url.QueryEscape(val),
-				} {
-					if len(form) >= 6 && !seen[form] {
-						seen[form] = true
-						pats = append(pats, pattern{text: form, tag: tag})
+					raw := []byte(val)
+					for _, form := range []string{
+						val,
+						base64.StdEncoding.EncodeToString(raw),
+						base64.RawStdEncoding.EncodeToString(raw),
+						base64.URLEncoding.EncodeToString(raw),
+						base64.RawURLEncoding.EncodeToString(raw),
+						url.QueryEscape(val),
+						url.PathEscape(val),
+					} {
+						if len(form) >= 6 && !seen[form] {
+							seen[form] = true
+							pats = append(pats, pattern{text: form, tag: tag})
+						}
 					}
 				}
 			}
@@ -125,10 +147,14 @@ func (r *Redactor) rebuild() {
 	r.patterns = pats
 	r.ac = newAho(texts)
 	r.shorts = shorts
+	r.hasSecrets.Store(len(pats) > 0 || len(shorts) > 0)
 }
 
 // RedactString replaces every matched secret form in s with its tag.
 func (r *Redactor) RedactString(s string) string {
+	if !r.hasSecrets.Load() || s == "" {
+		return s
+	}
 	r.mu.RLock()
 	ac, pats := r.ac, r.patterns
 	r.mu.RUnlock()
@@ -137,8 +163,9 @@ func (r *Redactor) RedactString(s string) string {
 	}
 	type hit struct{ start, end, pat int }
 	var hits []hit
-	ac.scan(s, func(pat, end int) {
+	ac.scanString(s, func(pat, end int) bool {
 		hits = append(hits, hit{end - len(pats[pat].text), end, pat})
+		return true
 	})
 	if len(hits) == 0 {
 		return s
@@ -166,6 +193,9 @@ func (r *Redactor) RedactString(s string) string {
 // ContainsSecret reports whether bytes hold any matched secret. Pcap bytes
 // are never rewritten; captures containing a match are flagged.
 func (r *Redactor) ContainsSecret(b []byte) bool {
+	if !r.hasSecrets.Load() || len(b) == 0 {
+		return false
+	}
 	r.mu.RLock()
 	ac := r.ac
 	r.mu.RUnlock()
@@ -173,7 +203,10 @@ func (r *Redactor) ContainsSecret(b []byte) bool {
 		return false
 	}
 	found := false
-	ac.scan(string(b), func(pat, end int) { found = true })
+	ac.scanBytes(b, func(pat, end int) bool {
+		found = true
+		return false
+	})
 	return found
 }
 
@@ -181,99 +214,126 @@ func (r *Redactor) ContainsSecret(b []byte) bool {
 // fields of maps/structs via their common shapes) are scrubbed; byte
 // payloads pass through untouched.
 func (r *Redactor) Redact(stream string, data any) any {
-	switch d := data.(type) {
-	case string:
-		return r.RedactString(d)
-	case map[string]any:
-		out := make(map[string]any, len(d))
-		for k, val := range d {
-			out[k] = r.redactValue(val)
-		}
-		return out
-	case []string:
-		out := make([]string, len(d))
-		for i, s := range d {
-			out[i] = r.RedactString(s)
-		}
-		return out
-	default:
-		return redactKnown(r, data)
-	}
-}
-
-func (r *Redactor) redactValue(v any) any {
-	switch d := v.(type) {
-	case string:
-		r.mu.RLock()
-		tag, isShort := r.shorts[d]
-		r.mu.RUnlock()
-		if isShort {
-			return tag
-		}
-		return r.RedactString(d)
-	case map[string]any:
-		out := make(map[string]any, len(d))
-		for k, val := range d {
-			out[k] = r.redactValue(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(d))
-		for i, val := range d {
-			out[i] = r.redactValue(val)
-		}
-		return out
-	case []string:
-		out := make([]string, len(d))
-		for i, s := range d {
-			if red, ok := r.redactValue(s).(string); ok {
-				out[i] = red
-			}
-		}
-		return out
-	}
-	return v
-}
-
-// redactKnown scrubs struct payloads that expose text through a
-// Text/Line/Message field via reflection-free JSON round-trip for generic
-// safety: values are marshalled, scrubbed, and — only when something
-// changed — returned as a generic map. Unchanged data returns as-is.
-func redactKnown(r *Redactor, data any) any {
-	if data == nil {
+	if !r.hasSecrets.Load() || data == nil {
 		return data
 	}
 	if _, ok := data.([]byte); ok {
 		return data
 	}
-	return redactJSON(r, data)
+	out, _ := r.redactValue(data)
+	return out
 }
 
-// --- Aho–Corasick ---
+func (r *Redactor) redactScalarString(d string) (string, bool) {
+	if d == "" {
+		return d, false
+	}
+	r.mu.RLock()
+	tag, isShort := r.shorts[d]
+	r.mu.RUnlock()
+	if isShort {
+		return tag, true
+	}
+	out := r.RedactString(d)
+	return out, out != d
+}
+
+func (r *Redactor) redactValue(v any) (any, bool) {
+	switch d := v.(type) {
+	case nil, bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, float32, float64,
+		json.Number, []byte:
+		return v, false
+	case string:
+		return r.redactScalarString(d)
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(d))
+		for k, val := range d {
+			rk, kc := r.redactScalarString(k)
+			rv, vc := r.redactValue(val)
+			if kc || vc {
+				changed = true
+			}
+			out[rk] = rv
+		}
+		if !changed {
+			return v, false
+		}
+		return out, true
+	case map[string]string:
+		changed := false
+		out := make(map[string]string, len(d))
+		for k, val := range d {
+			rk, kc := r.redactScalarString(k)
+			rv, vc := r.redactScalarString(val)
+			if kc || vc {
+				changed = true
+			}
+			out[rk] = rv
+		}
+		if !changed {
+			return v, false
+		}
+		return out, true
+	case []any:
+		changed := false
+		out := make([]any, len(d))
+		for i, val := range d {
+			rv, vc := r.redactValue(val)
+			if vc {
+				changed = true
+			}
+			out[i] = rv
+		}
+		if !changed {
+			return v, false
+		}
+		return out, true
+	case []string:
+		changed := false
+		out := make([]string, len(d))
+		for i, s := range d {
+			rs, sc := r.redactScalarString(s)
+			if sc {
+				changed = true
+			}
+			out[i] = rs
+		}
+		if !changed {
+			return v, false
+		}
+		return out, true
+	default:
+		return redactJSON(r, v)
+	}
+}
+
+// --- Aho–Corasick (byte-level) ---
 
 type ahoNode struct {
-	next map[rune]int
+	next map[byte]int
 	fail int
 	out  []int
 }
 
 type aho struct {
 	nodes []ahoNode
-	lens  []int // rune lengths per pattern
 }
 
 func newAho(patterns []string) *aho {
-	a := &aho{nodes: []ahoNode{{next: map[rune]int{}}}, lens: make([]int, len(patterns))}
+	if len(patterns) == 0 {
+		return nil
+	}
+	a := &aho{nodes: []ahoNode{{next: map[byte]int{}}}}
 	for pi, p := range patterns {
 		state := 0
-		runes := []rune(p)
-		a.lens[pi] = len(p)
-		_ = runes
-		for _, ch := range p {
+		for i := 0; i < len(p); i++ {
+			ch := p[i]
 			nxt, ok := a.nodes[state].next[ch]
 			if !ok {
 				nxt = len(a.nodes)
-				a.nodes = append(a.nodes, ahoNode{next: map[rune]int{}})
+				a.nodes = append(a.nodes, ahoNode{next: map[byte]int{}})
 				a.nodes[state].next[ch] = nxt
 			}
 			state = nxt
@@ -309,10 +369,12 @@ func newAho(patterns []string) *aho {
 	return a
 }
 
-// scan calls fn(patternIndex, endByteIndex) for every match.
-func (a *aho) scan(s string, fn func(pat, end int)) {
+// scanString calls fn(patternIndex, endByteIndex) for every match, stopping
+// early if fn returns false.
+func (a *aho) scanString(s string, fn func(pat, end int) bool) {
 	state := 0
-	for i, ch := range s {
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
 		for {
 			if nxt, ok := a.nodes[state].next[ch]; ok {
 				state = nxt
@@ -323,9 +385,34 @@ func (a *aho) scan(s string, fn func(pat, end int)) {
 			}
 			state = a.nodes[state].fail
 		}
-		end := i + len(string(ch))
 		for _, pat := range a.nodes[state].out {
-			fn(pat, end)
+			if !fn(pat, i+1) {
+				return
+			}
+		}
+	}
+}
+
+// scanBytes calls fn(patternIndex, endByteIndex) for every match on b without
+// copying b to a string, stopping early if fn returns false.
+func (a *aho) scanBytes(b []byte, fn func(pat, end int) bool) {
+	state := 0
+	for i := 0; i < len(b); i++ {
+		ch := b[i]
+		for {
+			if nxt, ok := a.nodes[state].next[ch]; ok {
+				state = nxt
+				break
+			}
+			if state == 0 {
+				break
+			}
+			state = a.nodes[state].fail
+		}
+		for _, pat := range a.nodes[state].out {
+			if !fn(pat, i+1) {
+				return
+			}
 		}
 	}
 }

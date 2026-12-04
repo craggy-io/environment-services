@@ -84,7 +84,7 @@ func (d *Adapter) installImage(ctx context.Context, pkg string) error {
 	if cli := d.androidCLI(); cli != "" {
 		bin, args = cli, []string{"--sdk=" + d.SDK, "sdk", "install", strings.ReplaceAll(pkg, ";", "/")}
 	}
-	out, err := runToolInput(ctx, bin, args, "y\ny\ny\ny\ny\n", sdkEnv(d.SDK, d.avdHome()))
+	out, err := runToolInput(ctx, bin, args, strings.Repeat("y\n", 32), sdkEnv(d.SDK, d.avdHome()))
 	if err != nil {
 		return fmt.Errorf("android: install %s: %w\n%s", pkg, err, tailLines(string(out), 20))
 	}
@@ -135,7 +135,11 @@ func VariantKey(o *envspec.AndroidOptions) string {
 	if img == "" {
 		img = envspec.GoogleAPIs
 	}
-	return fmt.Sprintf("craggy-%s-%d-%s-%s", strings.ReplaceAll(string(img), "_", "-"), api, abi, o.Root)
+	root := o.Root
+	if root == "" {
+		root = envspec.RootNone
+	}
+	return fmt.Sprintf("craggy-%s-%d-%s-%s", strings.ReplaceAll(string(img), "_", "-"), api, abi, root)
 }
 
 func (d *Adapter) variantOptions(p envspec.Profile) *envspec.AndroidOptions {
@@ -148,6 +152,9 @@ func (d *Adapter) variantOptions(p envspec.Profile) *envspec.AndroidOptions {
 		}
 		if o.Image == "" {
 			o.Image = envspec.GoogleAPIs
+		}
+		if o.Root == "" {
+			o.Root = envspec.RootNone
 		}
 	}
 	if o.ABI == "" {
@@ -165,9 +172,20 @@ func (d *Adapter) avdExists(key string) bool {
 	return err == nil
 }
 
+func (d *Adapter) cleanSnapshotDir(key string) string {
+	return filepath.Join(d.avdHome(), key+".avd", "snapshots", "clean")
+}
+
 func (d *Adapter) cleanSnapshotExists(key string) bool {
-	_, err := os.Stat(filepath.Join(d.avdHome(), key+".avd", "snapshots", "clean"))
-	return err == nil
+	dir := d.cleanSnapshotDir(key)
+	// Require our completion sentinel or QEMU's snapshot.pb so a crashed
+	// half-written snapshot directory is never mistaken for a usable base.
+	for _, marker := range []string{".craggy-ready", "snapshot.pb"} {
+		if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // ProfilePrepared reports whether a profile's SDK image, base AVD and
@@ -256,34 +274,41 @@ func (d *Adapter) PrepareProfile(ctx context.Context, p envspec.Profile, progres
 	}
 	report("base-avd", "saving clean snapshot")
 	if _, err := d.emu(ctx, inst.serial, "avd snapshot save clean"); err != nil {
+		_ = os.RemoveAll(d.cleanSnapshotDir(key))
 		return fmt.Errorf("android: save clean snapshot: %w", err)
 	}
 	_, _ = d.emu(ctx, inst.serial, "avd snapshot list")
+	_ = os.WriteFile(filepath.Join(d.cleanSnapshotDir(key), ".craggy-ready"), []byte("ok\n"), 0o644)
 	return nil
 }
 
 // setupBase performs in-guest first-boot preparation: root (adb), push the
-// frida-server binary, install the proxy CA when configured. Everything is
-// best-effort except root for rooted variants; failures surface as
+// frida-server binary, install the proxy CA when configured, and condition
+// UI settings (disable animations, stay awake, dismiss keyguard). Everything
+// is best-effort except root for rooted variants; failures surface as
 // component state later rather than blocking the base.
 func (d *Adapter) setupBase(ctx context.Context, inst *Instance, o *envspec.AndroidOptions, report func(string, string)) error {
 	serial := inst.serial
 	report("base-avd", "waiting for package manager")
 	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {
-		out, code, err := d.transport().Run(ctx, serial, "pm list packages 2>/dev/null | head -1")
+		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		out, code, err := d.transport().Run(probeCtx, serial, "pm path android 2>/dev/null")
+		cancel()
 		if err == nil && code == 0 && strings.Contains(out, "package:") {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(time.Second):
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("android: package manager never answered on %s", serial)
 		}
 	}
+	// Workspace root used by transfer and Frida logs (create before Frida start).
+	_, _, _ = d.transport().Run(ctx, serial, "mkdir -p /data/local/tmp/work")
 	if o.Root == envspec.RootADB {
 		report("components", "adb root")
 		if err := androiddev.RootADB(ctx, d.transport(), serial, 2*time.Minute); err != nil {
@@ -300,8 +325,11 @@ func (d *Adapter) setupBase(ctx context.Context, inst *Instance, o *envspec.Andr
 	if d.ProxyCAPEM != "" {
 		_ = inst.dev.EnsureProxyCA(ctx)
 	}
-	// Workspace root used by transfer.
-	_, _, _ = d.transport().Run(ctx, serial, "mkdir -p /data/local/tmp/work")
+	// Disable animations, stay awake and dismiss keyguard for reliable
+	// agent UI automation, and record baseline 3rd-party packages for
+	// fast read-only warm-pool resets.
+	_ = inst.dev.ConditionUI(ctx)
+	_, _, _ = d.transport().Run(ctx, serial, "pm list packages -3 2>/dev/null > /data/local/tmp/.craggy-baseline-pkgs")
 	return nil
 }
 

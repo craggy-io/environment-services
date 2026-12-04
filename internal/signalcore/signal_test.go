@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -308,5 +310,158 @@ func TestCaptureSelectsEnvelopeCollector(t *testing.T) {
 		if err != nil || len(exported.Collectors) != 1 || exported.Collectors[0] != "own" {
 			t.Fatalf("export=%+v err=%v", exported, err)
 		}
+	}
+}
+
+func TestSubscriptionDeliverCloseRaceAndAccounting(t *testing.T) {
+	hub := signalcore.NewHub()
+	defer hub.Close()
+	// Stress concurrent Publish vs Subscription.Close to ensure no send-on-closed-channel panic.
+	for iter := 0; iter < 50; iter++ {
+		sub, err := hub.Subscribe(context.Background(), envspec.Selector{Streams: []string{"s@1"}}, signalcore.WithBuffer(2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				hub.Publish(envspec.SignalEvent{Stream: "s@1", Source: "env", Collector: "c1", Seq: uint64(i + 1)})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Microsecond * time.Duration(iter%10))
+			sub.Close()
+		}()
+		wg.Wait()
+	}
+
+	// Verify drop-oldest accounting, Quality().Gaps clone, and empty collector guard.
+	sub, err := hub.Subscribe(context.Background(), envspec.Selector{Streams: []string{"s@1"}}, signalcore.WithBuffer(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	// Collector-less events with arbitrary seqs must not record seq gaps.
+	hub.Publish(envspec.SignalEvent{Stream: "s@1", Source: "env", Seq: 1})
+	hub.Publish(envspec.SignalEvent{Stream: "s@1", Source: "env", Seq: 10})
+	// Next two overflow buffer of 2: each drops 1 oldest and delivers 1 new.
+	hub.Publish(envspec.SignalEvent{Stream: "s@1", Source: "env", Collector: "c1", Seq: 1})
+	hub.Publish(envspec.SignalEvent{Stream: "s@1", Source: "env", Collector: "c1", Seq: 5})
+
+	q := sub.Quality()
+	if q.Received != 4 || q.Dropped != 2 || q.SeqGaps != 3 || len(q.Gaps) != 1 {
+		t.Fatalf("quality = %+v, want Received=4 Dropped=2 SeqGaps=3 len(Gaps)=1", q)
+	}
+	// Mutating returned Gaps slice must not mutate subscription state.
+	q.Gaps[0].Reason = "mutated"
+	if sub.Quality().Gaps[0].Reason != "seq-gap" {
+		t.Fatalf("Quality() did not clone Gaps")
+	}
+}
+
+func TestParamsDigestCanonical(t *testing.T) {
+	a := signalcore.ParamsDigest(json.RawMessage(`{"b": 2, "a": [1, {"y": true, "x": false}]}`))
+	b := signalcore.ParamsDigest(json.RawMessage(`{"a":[1,{"x":false,"y":true}],"b":2}`))
+	if a == "" || a != b {
+		t.Fatalf("canonical digests differ: %q vs %q", a, b)
+	}
+	if signalcore.ParamsDigest(json.RawMessage("   \t\n ")) != "" {
+		t.Fatalf("whitespace params should produce empty digest")
+	}
+}
+
+func TestRecorderBatchSpillWireTypesFlushAndLatest(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	rec := signalcore.NewRecorder(signalcore.RecorderConfig{Dir: dir, RingWindow: time.Hour, RingBytes: 4096})
+	hub := signalcore.NewHub(signalcore.WithRecorder(rec))
+	defer hub.Close()
+
+	// Publish 100 events (~15KB total) -> should batch spill into far fewer than 100 segments.
+	for i := 1; i <= 100; i++ {
+		hub.Publish(envspec.SignalEvent{
+			Stream: "batch@1", Source: "env_a", Collector: "c1", Seq: uint64(i),
+			Time: base.Add(time.Duration(i) * time.Second),
+			Data: map[string]any{"i": i, "pad": strings.Repeat("p", 80)},
+		})
+	}
+	segs, _ := filepath.Glob(filepath.Join(dir, "*", "*", "*.zst"))
+	if len(segs) == 0 || len(segs) > 25 {
+		t.Fatalf("expected batched segments (1..25), got %d", len(segs))
+	}
+
+	// Base64-looking string Data must NOT become []byte; real []byte MUST stay []byte.
+	hub.Publish(envspec.SignalEvent{Stream: "str@1", Source: "env_b", Time: base.Add(10 * time.Second), Data: "deadbeef"})
+	hub.Publish(envspec.SignalEvent{Stream: "bin@1", Source: "env_b", Time: base.Add(11 * time.Second), Data: []byte{0xde, 0xad, 0xbe, 0xef}})
+	if err := rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Repeated Flush() must not duplicate collector-less events or create extra segments.
+	beforeCount, _ := filepath.Glob(filepath.Join(dir, "*", "*", "*.zst"))
+	if err := rec.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	afterCount, _ := filepath.Glob(filepath.Join(dir, "*", "*", "*.zst"))
+	if len(afterCount) != len(beforeCount) {
+		t.Fatalf("second Flush wrote extra segments: %d -> %d", len(beforeCount), len(afterCount))
+	}
+
+	evs, _, err := rec.Query(envspec.Selector{Streams: []string{"str@1"}, Sources: []string{"env_b"}}, base, base.Add(time.Minute))
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("str@1 after Flush: len=%d err=%v", len(evs), err)
+	}
+	if s, ok := evs[0].Data.(string); !ok || s != "deadbeef" {
+		t.Fatalf("string corrupted after spill: %T %#v", evs[0].Data, evs[0].Data)
+	}
+
+	// Reload from disk: ring is empty, verify wire types and Latest() segment fallback.
+	reopened := signalcore.NewRecorder(signalcore.RecorderConfig{Dir: dir})
+	if got := reopened.Latest("env_b"); !got.Equal(base.Add(11 * time.Second)) {
+		t.Fatalf("Latest from segments = %v, want %v", got, base.Add(11*time.Second))
+	}
+	binEvs, _, err := reopened.Query(envspec.Selector{Streams: []string{"bin@1"}, Sources: []string{"env_b"}}, base, base.Add(time.Minute))
+	if err != nil || len(binEvs) != 1 {
+		t.Fatalf("bin@1 reloaded: len=%d err=%v", len(binEvs), err)
+	}
+	if b, ok := binEvs[0].Data.([]byte); !ok || len(b) != 4 || b[0] != 0xde {
+		t.Fatalf("bytes corrupted after reload: %T %#v", binEvs[0].Data, binEvs[0].Data)
+	}
+}
+
+func TestFilterTypedSlicesAndStructData(t *testing.T) {
+	type inner struct {
+		Port int `json:"port"`
+	}
+	type embedded struct {
+		Host string `json:"host"`
+	}
+	type payload struct {
+		embedded
+		Tag   string `json:"tag"`
+		Empty string `json:"empty,omitempty"`
+		Inner inner  `json:"inner"`
+	}
+	ev := envspec.SignalEvent{
+		Stream: "net@1", Source: "env_1", Collector: "c1",
+		Data: payload{embedded: embedded{Host: "example.com"}, Tag: "http", Inner: inner{Port: 443}},
+	}
+	f := envspec.Filter{
+		{Field: "tag", Op: envspec.OpIn, Value: []string{"dns", "http"}},
+		{Field: "inner.port", Op: envspec.OpIn, Value: []int{80, 443}},
+		{Field: "host", Op: envspec.OpEq, Value: "example.com"},
+		{Field: "empty", Op: envspec.OpNe, Value: "x"},
+	}
+	if !signalcore.FilterMatch(f, ev) {
+		t.Fatalf("struct filter with typed slices failed to match")
+	}
+	if _, ok := signalcore.DataField(ev, "empty"); ok {
+		t.Fatalf("omitempty zero field should not exist")
+	}
+	wf, err := signalcore.Where(map[string]any{"tag": []string{"dns", "http"}})
+	if err != nil || !signalcore.FilterMatch(wf, ev) {
+		t.Fatalf("Where with []string failed: err=%v", err)
 	}
 }

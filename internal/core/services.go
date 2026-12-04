@@ -37,6 +37,7 @@ type serviceParams struct {
 
 type managedService struct {
 	m        *Manager
+	key      string
 	mu       sync.Mutex
 	info     envspec.ServiceInfo
 	spec     envspec.ServiceSpec
@@ -109,78 +110,96 @@ func (m *Manager) AcquireService(ctx context.Context, owner envspec.Owner, reque
 	h := sha256.Sum256(b)
 	key := hex.EncodeToString(h[:])
 
-	m.mu.Lock()
-	if m.closed {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, ErrClosed
+		}
+		s := m.services[key]
+		if s != nil {
+			s.mu.Lock()
+			// Only a starting/ready generation can be joined; draining,
+			// stopped, failed and lost generations are kept addressable
+			// for their borrowers while a replacement starts.
+			terminal := s.info.State != "starting" && s.info.State != "ready"
+			s.mu.Unlock()
+			if terminal {
+				m.services[s.info.ID] = s // keep addressable for its borrowers
+				s = nil
+			}
+		}
+		if s == nil {
+			s = &managedService{
+				m: m, key: key, spec: r.Service, ready: make(chan struct{}), done: make(chan struct{}),
+				stop: make(chan struct{}), gate: make(chan struct{}, 1),
+				lastUse: m.now(), leases: map[string]func(){},
+				info: envspec.ServiceInfo{ID: envspec.NewID("svc_"), Generation: envspec.NewID("gen_"),
+					Name: r.Service.Name, Version: r.Service.Version, State: "starting"},
+			}
+			m.services[key] = s
+			m.wg.Add(1)
+			go s.run(owner, r.Environment)
+		}
 		m.mu.Unlock()
-		return nil, ErrClosed
-	}
-	s := m.services[key]
-	if s != nil {
-		s.mu.Lock()
-		// Only a starting/ready generation can be joined; draining,
-		// stopped, failed and lost generations are kept addressable
-		// for their borrowers while a replacement starts.
-		terminal := s.info.State != "starting" && s.info.State != "ready"
-		s.mu.Unlock()
-		if terminal {
-			m.services[s.info.ID] = s // keep addressable for its borrowers
-			s = nil
-		}
-	}
-	if s == nil {
-		s = &managedService{
-			m: m, spec: r.Service, ready: make(chan struct{}), done: make(chan struct{}),
-			stop: make(chan struct{}), gate: make(chan struct{}, 1),
-			lastUse: m.now(), leases: map[string]func(){},
-			info: envspec.ServiceInfo{ID: envspec.NewID("svc_"), Generation: envspec.NewID("gen_"),
-				Name: r.Service.Name, Version: r.Service.Version, State: "starting"},
-		}
-		m.services[key] = s
-		m.wg.Add(1)
-		go s.run(owner, r.Environment)
-	}
-	m.mu.Unlock()
 
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-s.ready:
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.ready:
+		}
+		s.mu.Lock()
+		if err := m.requireOpenOwner(borrowOwner); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		if s.info.State == "draining" || s.info.State == "stopped" {
+			// Raced an idle timeout or StopService: retry to start/join a fresh generation.
+			s.mu.Unlock()
+			continue
+		}
+		if s.info.State != "ready" {
+			id, failMsg := s.info.ID, s.info.Failure
+			s.mu.Unlock()
+			return nil, fmt.Errorf("%w: service %s: %s", envspec.ErrNotReady, id, failMsg)
+		}
+		id := envspec.NewID("service_borrow_")
+		release, err := m.Borrow(m.ctx, s.envID, id)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		// A service borrow lasts until Release or drain, not the generic
+		// borrow TTL: clear its expiry once. The borrower's identity (the
+		// borrow row + Handle.borrowJob) stays distinct from the service
+		// generation and from the transaction Lock.
+		if err := m.store.SetBorrow(s.envID, id, time.Time{}); err != nil {
+			release()
+			s.mu.Unlock()
+			return nil, err
+		}
+		s.leases[id] = release
+		s.lastUse = m.now()
+		s.info.Borrowers = len(s.leases)
+		s.persistLocked("service.borrowed")
+		e, err := m.freshEnv(s.envID)
+		if err != nil {
+			release()
+			delete(s.leases, id)
+			s.info.Borrowers = len(s.leases)
+			s.mu.Unlock()
+			return nil, err
+		}
+		envID := s.envID
+		s.mu.Unlock()
+		return &serviceLease{
+			s: s, id: id,
+			h: Handle{m: m, EnvID: envID, Generation: e.Generation, borrowJob: id},
+		}, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := m.requireOpenOwner(borrowOwner); err != nil {
-		return nil, err
-	}
-	if s.info.State != "ready" {
-		return nil, fmt.Errorf("%w: service %s: %s", envspec.ErrNotReady, s.info.ID, s.info.Failure)
-	}
-	id := envspec.NewID("service_borrow_")
-	release, err := m.Borrow(m.ctx, s.envID, id)
-	if err != nil {
-		return nil, err
-	}
-	// A service borrow lasts until Release or drain, not the generic
-	// borrow TTL: clear its expiry once. The borrower's identity (the
-	// borrow row + Handle.borrowJob) stays distinct from the service
-	// generation and from the transaction Lock.
-	if err := m.store.SetBorrow(s.envID, id, time.Time{}); err != nil {
-		release()
-		return nil, err
-	}
-	s.leases[id] = release
-	s.lastUse = m.now()
-	s.info.Borrowers = len(s.leases)
-	s.persistLocked("service.borrowed")
-	e, err := m.freshEnv(s.envID)
-	if err != nil {
-		release()
-		delete(s.leases, id)
-		return nil, err
-	}
-	return &serviceLease{
-		s: s, id: id,
-		h: Handle{m: m, EnvID: s.envID, Generation: e.Generation, borrowJob: id},
-	}, nil
 }
 
 func (s *managedService) activityName() string { return "service:" + s.info.ID }
@@ -239,7 +258,17 @@ func (s *managedService) variables(input map[string]string) map[string]string {
 func (s *managedService) run(owner envspec.Owner, spec envspec.Spec) {
 	m := s.m
 	defer m.wg.Done()
-	defer close(s.done)
+	defer func() {
+		m.mu.Lock()
+		if m.services[s.key] == s {
+			delete(m.services, s.key)
+		}
+		if m.services[s.info.ID] == s {
+			delete(m.services, s.info.ID)
+		}
+		m.mu.Unlock()
+		close(s.done)
+	}()
 	readyClosed := false
 	defer func() {
 		if !readyClosed {
@@ -256,6 +285,11 @@ func (s *managedService) run(owner envspec.Owner, spec envspec.Spec) {
 		s.setState("failed", err)
 		return
 	}
+	defer func() {
+		c, stop := context.WithTimeout(context.Background(), s.spec.StopTimeout)
+		defer stop()
+		_ = m.Release(c, h.EnvID)
+	}()
 	// A profile default may still have armed a lease expiry. Clear it
 	// once, at acquisition: the supervisor holds this lease for the
 	// service's life and no tick renews it.
@@ -269,11 +303,6 @@ func (s *managedService) run(owner envspec.Owner, spec envspec.Spec) {
 	s.info.Image = h.Info().Image
 	s.mu.Unlock()
 	s.setState("starting", nil)
-	defer func() {
-		c, stop := context.WithTimeout(context.Background(), s.spec.StopTimeout)
-		defer stop()
-		_ = m.Release(c, h.EnvID)
-	}()
 
 	lifetime, end := context.WithCancel(m.ctx)
 	defer end()
@@ -365,7 +394,12 @@ func (s *managedService) run(owner envspec.Owner, spec envspec.Spec) {
 			s.retainFailed()
 			return
 		case <-s.stop:
-			s.setState("draining", nil)
+			s.mu.Lock()
+			if s.info.State != "draining" {
+				s.info.State = "draining"
+				s.persistLocked("service.draining")
+			}
+			s.mu.Unlock()
 			c, cstop := context.WithTimeout(m.ctx, s.spec.StopTimeout)
 			drained := s.waitBorrowers(c)
 			if drained && len(s.spec.Stop) > 0 {
@@ -383,6 +417,10 @@ func (s *managedService) run(owner envspec.Owner, spec envspec.Spec) {
 			// and borrower borrows are non-expiring (AcquireService).
 			s.mu.Lock()
 			idle := len(s.leases) == 0 && m.now().Sub(s.lastUse) >= s.spec.IdleTimeout
+			if idle && s.info.State == "ready" {
+				s.info.State = "draining"
+				s.persistLocked("service.draining")
+			}
 			s.mu.Unlock()
 			if idle {
 				s.stopOnce.Do(func() { close(s.stop) })

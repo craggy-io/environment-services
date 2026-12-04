@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -44,10 +45,19 @@ else echo ok; fi`)
 
 func (b *binderCollector) Params() *jsonschema.Schema { return nil }
 func (b *binderCollector) Run(ctx context.Context, params json.RawMessage, out signalcore.Emitter) error {
-	script := "TR=/sys/kernel/tracing; [ -d $TR ] || TR=/sys/kernel/debug/tracing; " +
+	script := "TR=/sys/kernel/tracing; [ -d $TR/events ] || TR=/sys/kernel/debug/tracing; " +
 		"echo 1 > $TR/events/binder/binder_transaction/enable 2>/dev/null; " +
 		"echo 1 > $TR/events/binder/binder_transaction_received/enable 2>/dev/null; " +
+		"echo 1 > $TR/tracing_on 2>/dev/null; " +
 		"cat $TR/trace_pipe"
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		disable := "TR=/sys/kernel/tracing; [ -d $TR/events ] || TR=/sys/kernel/debug/tracing; " +
+			"echo 0 > $TR/events/binder/binder_transaction/enable 2>/dev/null; " +
+			"echo 0 > $TR/events/binder/binder_transaction_received/enable 2>/dev/null"
+		_, _, _ = b.dev.RootShell(cleanCtx, disable)
+	}()
 	err := guestExecLinesRoot(ctx, b.dev, script, func(line string) {
 		if !strings.Contains(line, "binder_transaction") {
 			return
@@ -94,12 +104,16 @@ func parseBinderLine(line string) envspec.BinderData {
 	}
 	d.Reply = get("reply") == "1" || strings.Contains(line, "binder_transaction_received")
 	if d.PID == 0 {
-		// Fall back to the leading task-pid.
-		f := strings.Fields(line)
-		if len(f) > 0 {
-			if i := strings.LastIndex(f[0], "-"); i >= 0 {
-				d.PID, _ = strconv.Atoi(f[0][i+1:])
-			}
+		// Fall back to the leading task-pid before " [cpu]" so task names
+		// containing spaces (e.g. "AsyncTask #1-4567 [001]") still parse.
+		head := line
+		if bi := strings.Index(line, " ["); bi > 0 {
+			head = strings.TrimSpace(line[:bi])
+		} else if f := strings.Fields(line); len(f) > 0 {
+			head = f[0]
+		}
+		if i := strings.LastIndex(head, "-"); i >= 0 {
+			d.PID, _ = strconv.Atoi(head[i+1:])
 		}
 	}
 	return d

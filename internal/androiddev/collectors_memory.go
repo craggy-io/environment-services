@@ -167,8 +167,12 @@ func (w *memoryWatch) report(step string, err error) {
 // publish emits a part's read as a snapshot, or as unchanged when
 // it repeats the last snapshot of that part.
 func (w *memoryWatch) publish(key string, ev envspec.MemoryEvent) {
+	changeKey := ev.SHA256
+	if ev.ReadError != "" {
+		changeKey = "err:" + ev.ReadError
+	}
 	prev, seen := w.last[key]
-	if seen && ev.ReadError == "" && prev.sha == ev.SHA256 {
+	if seen && prev.key == changeKey {
 		ev.Kind = "unchanged"
 		ev.Bytes = nil
 		ev.Since = prev.when.UTC().Format(time.RFC3339Nano)
@@ -177,7 +181,7 @@ func (w *memoryWatch) publish(key string, ev envspec.MemoryEvent) {
 	}
 	ev.Kind, ev.Baseline = "snapshot", !seen
 	at := time.Now()
-	w.last[key] = stateEmitted{key: ev.ReadError, sha: ev.SHA256, when: at}
+	w.last[key] = stateEmitted{key: changeKey, sha: ev.SHA256, when: at}
 	w.emitAt(ev, at)
 }
 
@@ -190,8 +194,10 @@ func (w *memoryWatch) cycle(ctx context.Context) {
 
 	pid, start, err := w.resolveProcess(ctx)
 	if err != nil {
-		w.process = ""
-		w.last = map[string]stateEmitted{}
+		if w.process != "" {
+			w.process = ""
+			w.last = map[string]stateEmitted{}
+		}
 		w.publish("maps", envspec.MemoryEvent{Part: "maps", ReadError: err.Error()})
 		return
 	}
@@ -235,12 +241,13 @@ func (w *memoryWatch) cycle(ctx context.Context) {
 func (w *memoryWatch) readMapping(ctx context.Context, pid int, start string, m memMapping, budget int) envspec.MemoryEvent {
 	ev := envspec.MemoryEvent{Part: "mapping", PID: pid, Start: start, Address: m.begin, End: m.end, Perms: m.perms, Offset: m.offset, Path: m.path}
 	size := m.end - m.begin
-	want := int(size)
-	if want > w.p.MaxMappingBytes {
-		want = w.p.MaxMappingBytes
+	capLimit := w.p.MaxMappingBytes
+	if budget < capLimit {
+		capLimit = budget
 	}
-	if want > budget {
-		want = budget
+	want := capLimit
+	if size < uint64(capLimit) {
+		want = int(size)
 	}
 	pages := want / memoryPageBytes
 	if pages == 0 {
@@ -386,7 +393,7 @@ func parseMapsLine(line string) (memMapping, bool) {
 	}
 	path := ""
 	if len(fields) > 5 {
-		path = fields[5]
+		path = strings.Join(fields[5:], " ")
 	}
 	return memMapping{begin: begin, end: end, offset: offset, perms: fields[1], path: path}, true
 }
