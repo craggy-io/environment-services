@@ -323,7 +323,16 @@ func (d *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 	}
 	s.Android = o
 	key := VariantKey(o)
-	if !d.cleanSnapshotExists(key) {
+	// The snapshot's folder is there before the preparing boot has
+	// finished saving it and gone: wait out a preparation in flight
+	// before trusting it.
+	release, err := d.holdVariant(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	prepared := d.cleanSnapshotExists(key)
+	release()
+	if !prepared {
 		prof := envspec.Profile{Name: s.Profile, Kind: envspec.Android, Android: o}
 		if err := d.PrepareProfile(ctx, prof, progress); err != nil {
 			return nil, fmt.Errorf("android: prepare variant: %w", err)

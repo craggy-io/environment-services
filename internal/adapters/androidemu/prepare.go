@@ -195,6 +195,17 @@ func (d *Adapter) PrepareProfile(ctx context.Context, p envspec.Profile, progres
 		return err
 	}
 	o := d.variantOptions(p)
+	// One preparation per variant at a time. Two environments asked for
+	// together on a fresh installation both found no clean snapshot and
+	// both booted the base AVD writable; the emulator refuses a second
+	// copy of an AVD ("Running multiple emulators with the same AVD"),
+	// and one of them failed. The second now waits, and finds the
+	// snapshot the first one saved.
+	release, err := d.holdVariant(ctx, VariantKey(o))
+	if err != nil {
+		return err
+	}
+	defer release()
 	report := func(stage, msg string) {
 		if progress != nil {
 			progress(envspec.Progress{Op: "provision", Stage: stage, Message: msg})
@@ -302,4 +313,25 @@ func tailLines(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+// holdVariant waits for key's preparation token and returns what gives it
+// back. It gives up when ctx does.
+func (d *Adapter) holdVariant(ctx context.Context, key string) (func(), error) {
+	d.mu.Lock()
+	if d.preparing == nil {
+		d.preparing = map[string]chan struct{}{}
+	}
+	token := d.preparing[key]
+	if token == nil {
+		token = make(chan struct{}, 1)
+		d.preparing[key] = token
+	}
+	d.mu.Unlock()
+	select {
+	case token <- struct{}{}:
+		return func() { <-token }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("android: waiting for %s to be prepared: %w", key, ctx.Err())
+	}
 }

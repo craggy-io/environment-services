@@ -61,6 +61,9 @@ type Adapter struct {
 
 	mu    sync.Mutex
 	ports map[int]string // console port → env ID
+	// preparing holds one token channel per variant: whoever prepares a
+	// variant, or boots from it for the first time, holds its token.
+	preparing map[string]chan struct{}
 	// components is core's component sink (WatchComponents).
 	components *componentSink
 }
