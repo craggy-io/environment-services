@@ -267,7 +267,10 @@ func (i *Instance) Reset(ctx context.Context, op adapter.OpContext) error {
 	if err := i.dev.Health(ctx); err != nil {
 		return fmt.Errorf("android: read-only reset health check failed: %w", err)
 	}
+	// The logs go too: left, the next holder read the last one's device
+	// logs as its own, and a trial could cite another trial's evidence.
 	resetScript := `
+logcat -b all -c 2>/dev/null || logcat -c 2>/dev/null || true
 rm -rf /data/local/tmp/work /data/local/tmp/craggy-install-*.apk 2>/dev/null || true
 mkdir -p /data/local/tmp/work
 if [ -f /data/local/tmp/.craggy-baseline-pkgs ]; then

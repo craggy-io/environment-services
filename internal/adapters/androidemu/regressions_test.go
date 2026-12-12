@@ -80,11 +80,17 @@ func TestReadOnlyLoadHintsAndResetRunsFastInGuestReset(t *testing.T) {
 	if err := inst.Reset(ctx, adapter.OpContext{}); err != nil {
 		t.Fatalf("read-only fast Reset failed: %v", err)
 	}
-	ranCleanup := false
+	ranCleanup, clearedLogs := false, false
 	for _, cmd := range f.runs {
 		if strings.Contains(cmd, ".craggy-baseline-pkgs") {
 			ranCleanup = true
 		}
+		if strings.Contains(cmd, "logcat -b all -c") {
+			clearedLogs = true
+		}
+	}
+	if !clearedLogs {
+		t.Fatalf("read-only Reset left the last holder's logcat; runs=%v", f.runs)
 	}
 	if !ranCleanup {
 		t.Fatalf("read-only Reset did not run in-guest package/workspace reset; runs=%v", f.runs)
