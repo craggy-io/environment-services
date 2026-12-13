@@ -230,10 +230,6 @@ func sdkEnv(sdk, avdHome string) []string {
 	return env
 }
 
-func runTool(ctx context.Context, bin string, args []string, environ []string) ([]byte, error) {
-	return runToolInput(ctx, bin, args, "", environ)
-}
-
 func runToolInput(ctx context.Context, bin string, args []string, stdin string, environ []string) ([]byte, error) {
 	cmd := osexec.CommandContext(ctx, bin, args...)
 	cmd.Env = environ

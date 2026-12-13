@@ -168,7 +168,7 @@ func (d *EnvCapDeps) EnvIdentity(id string) (envcap.EnvIdentity, error) {
 
 // ListEnvs adapts List to the envcap filter shape.
 func (d *EnvCapDeps) ListEnvs(f envcap.ListFilter) []envspec.Info {
-	return d.m.core.List(core.Filter{Owner: f.Owner, Session: f.Session, Live: f.Live})
+	return d.m.core.List(core.Filter{Owner: f.Owner, Session: f.Session, Live: f.Live, Warm: f.Warm})
 }
 
 // RenewLease is the sole holder-renewal path, by environment id.

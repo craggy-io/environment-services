@@ -77,6 +77,10 @@ type Config struct {
 	// a resource the backend still reports present (an emulator takes
 	// seconds to exit after it is killed); 20s.
 	DestroySettle time.Duration
+	// EndLeftovers destroys at Open what an earlier run over Dir left
+	// running: every environment recorded as live, warm or held, and
+	// every resource of this manager's with no record (endLeftovers).
+	EndLeftovers bool
 }
 
 // ShutdownMode selects what Close does with live environments.
@@ -94,6 +98,7 @@ type Filter struct {
 	Kind    envspec.Kind
 	State   envspec.State
 	Live    bool // only non-terminal
+	Warm    bool // only those idle in a warm pool
 }
 
 // runtimeEnv is the live, never-escaping runtime object for one env
@@ -265,6 +270,9 @@ func Open(ctx context.Context, c Config) (*Manager, error) {
 	if err := m.recover(ctx); err != nil {
 		m.shutdown()
 		return nil, err
+	}
+	if c.EndLeftovers {
+		m.endLeftovers(ctx)
 	}
 	m.reconcileServicesAtOpen(ctx)
 
@@ -840,6 +848,9 @@ func (m *Manager) List(f Filter) []envspec.Info {
 		if f.Live && e.Phase.Terminal() {
 			continue
 		}
+		if f.Warm && !e.Warm {
+			continue
+		}
 		out = append(out, m.InfoFor(e))
 	}
 	return out
@@ -1237,8 +1248,10 @@ func (m *Manager) backoffFor(attempt int) time.Duration {
 }
 
 // Close stops loops and closes the store. Drain releases everything
-// live first (bounded by ctx; unfinished releases stay durable ops
-// for the next Open). Disconnect leaves resources running.
+// live first, warm-pool environments included, destroying what was
+// created and disconnecting what was attached (bounded by ctx;
+// unfinished releases stay durable ops for the next Open).
+// Disconnect leaves resources running.
 func (m *Manager) Close(ctx context.Context, mode ShutdownMode) error {
 	m.mu.Lock()
 	if m.closed {

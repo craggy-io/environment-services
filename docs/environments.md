@@ -228,10 +228,19 @@ borrowers read its address from `ServiceLease.Info().Endpoints["tcp"]`.
 
 ## Shutdown
 
-`Close(ctx, ShutdownDrain)` releases everything this manager owns;
-`Close(ctx, ShutdownDisconnect)` detaches and leaves durable intent for the
-next Open over the same `Dir` to resume (pending operations, warm pools).
-There is no retain mode. `Close` is idempotent.
+`Close(ctx, ShutdownDrain)` releases everything this manager owns, the idle
+warm-pool environments included: created ones are destroyed, attached ones
+disconnected. `Close(ctx, ShutdownDisconnect)` detaches and leaves durable
+intent for the next Open over the same `Dir` to resume (pending operations,
+warm pools). There is no retain mode. `Close` is idempotent.
+
+`Config.EndLeftovers` makes Open destroy what an earlier run over the same
+`Dir` left running, for an application in which nothing may outlive the
+process that made it: every environment recorded as live, warm or held, is
+released and destroyed (never pooled), and a resource of this manager's
+(labelled with `ManagerID`, or in `Dir`'s instance records) that has no
+record is destroyed. Never set it on a reopen whose environments are still
+in use.
 
 Foreign resources — other managers', other tooling's, leftovers — are never
 adopted. Discovery skips them, and this package creates and recognises only

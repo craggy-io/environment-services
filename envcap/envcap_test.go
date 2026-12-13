@@ -219,6 +219,9 @@ func (f *fakeManager) ListEnvs(flt envcap.ListFilter) []envspec.Info {
 		if flt.Session != "" && e.info.Owner.Session != flt.Session {
 			continue
 		}
+		if flt.Warm && !e.info.Warm {
+			continue
+		}
 		out = append(out, e.info)
 	}
 	return out
@@ -815,6 +818,36 @@ func TestAgentFlowProvisionExecPushPullStatus(t *testing.T) {
 	call(t, reg, "env.release", map[string]any{"env": envID})
 	if envs := call(t, reg, "env.list", map[string]any{})["envs"].([]any); len(envs) != 0 {
 		t.Fatalf("env.list after release = %v, want empty", envs)
+	}
+}
+
+// A warm environment, kept idle for reuse and held by no one, is listed by
+// env.list, marked warm; env.status reports only what the caller holds.
+func TestEnvListShowsWarmEnvironments(t *testing.T) {
+	reg, mgr, _ := setupSet(t)
+	prov := call(t, reg, "env.provision", map[string]any{"profile": "linux-tools"})
+	held, _ := prov["env"].(string)
+	mgr.mu.Lock()
+	mgr.envs["env_warm1"] = &fakeEnv{info: envspec.Info{ID: "env_warm1", Kind: envspec.Android, Profile: "android",
+		State: envspec.StatePresent, Owner: envspec.Owner{ID: "system:warm-pool"}, Warm: true}}
+	mgr.mu.Unlock()
+	envs := call(t, reg, "env.list", map[string]any{})["envs"].([]any)
+	if len(envs) != 2 {
+		t.Fatalf("env.list = %v, want the held one and the warm one", envs)
+	}
+	byID := map[string]map[string]any{}
+	for _, v := range envs {
+		m := v.(map[string]any)
+		byID[m["env"].(string)] = m
+	}
+	if byID["env_warm1"]["warm"] != true {
+		t.Fatalf("warm env not marked warm: %v", byID["env_warm1"])
+	}
+	if _, marked := byID[held]["warm"]; marked {
+		t.Fatalf("held env marked warm: %v", byID[held])
+	}
+	if envs := call(t, reg, "env.status", map[string]any{})["envs"].([]any); len(envs) != 1 {
+		t.Fatalf("env.status = %v, want only the held env", envs)
 	}
 }
 

@@ -102,6 +102,7 @@ type ListFilter struct {
 	Owner   string
 	Session string
 	Live    bool
+	Warm    bool // only those idle in a warm pool
 }
 
 // ExecResult is one completed command: full (uncapped) streams, the

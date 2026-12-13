@@ -47,12 +47,12 @@ func (s *set) build() []capability {
 		Check:       s.checkManager,
 		Handler:     s.handleAttach})
 	add(capability{Name: "env.list", Version: 1, Effects: "readonly", Tags: []string{"agent"},
-		Description: "List the environments you hold (the same set env.status reports).", Handler: s.handleList})
+		Description: "List the environments you hold (the same set env.status reports), then the idle ones kept warm for reuse, each marked warm: true. A warm environment is held by no one: env.provision of its profile claims it, and it is destroyed when the environments subsystem or its core stops.", Handler: s.handleList})
 	add(capability{Name: "env.get", Version: 1, Effects: "readonly", Tags: []string{"agent"},
 		Description: "One environment's state, workspace and component health.",
 		Input:       inputSchema[envIDIn](), Handler: s.handleGet})
 	add(capability{Name: "env.release", Version: 1, Effects: "mutating", Tags: []string{"agent"},
-		Description: "Release an environment. Created environments are destroyed; attached physical devices are disconnected without wiping their apps or data. Idempotent.",
+		Description: "Release an environment. An attached physical device is disconnected without wiping its apps or data. A created environment is destroyed, except when its profile keeps one warm for reuse (the Android emulator profiles) and its warm pool has room: then it is reset (apps installed since boot removed, settings restored) and kept idle, held by no one, listed by env.list as warm until the next env.provision of that profile claims it. A warm environment is destroyed when the environments subsystem or its core stops, or when the machine runs short of memory. Idempotent.",
 		Input:       inputSchema[envIDIn](), Handler: s.handleRelease})
 	add(capability{Name: "env.keepalive", Version: 1, Effects: "mutating", Tags: []string{"agent"},
 		Description: "Extend an environment's holder lease. This is the only renewal: using an environment does not renew it.",
@@ -419,7 +419,11 @@ func (s *set) handleList(ctx context.Context, call *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"envs": s.heldEnvs(owner)}, nil
+	envs := s.heldEnvs(owner)
+	for _, info := range s.deps.Manager.ListEnvs(ListFilter{Live: true, Warm: true}) {
+		envs = append(envs, viewInfo(info))
+	}
+	return map[string]any{"envs": envs}, nil
 }
 
 type envIDIn struct {

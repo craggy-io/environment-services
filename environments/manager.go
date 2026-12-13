@@ -67,7 +67,7 @@ func (m *Manager) Release(ctx context.Context, id string) error {
 
 // List returns environment infos matching f.
 func (m *Manager) List(f Filter) []envspec.Info {
-	return m.core.List(core.Filter{Owner: f.Owner, Session: f.Session, Kind: f.Kind, State: f.State, Live: f.Live})
+	return m.core.List(core.Filter{Owner: f.Owner, Session: f.Session, Kind: f.Kind, State: f.State, Live: f.Live, Warm: f.Warm})
 }
 
 // Profiles lists registered profiles (stock, the <Dir>/profiles bundle

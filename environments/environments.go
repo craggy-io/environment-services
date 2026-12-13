@@ -79,6 +79,15 @@ type Config struct {
 	// Logger receives assembly notes (adapter skipped, rule trigger
 	// captures); nil discards.
 	Logger *slog.Logger
+	// EndLeftovers destroys at Open what an earlier run over the same
+	// Dir left running: every environment it recorded as live, warm
+	// or held, is released and destroyed (never pooled; an attached
+	// device is disconnected), and every resource made over this Dir
+	// (labelled with ManagerID, or in Dir's instance records) that has
+	// no record is destroyed. Set it when nothing may outlive the
+	// process that made it; never on a reopen whose environments are
+	// still in use. Resources of other managers are never touched.
+	EndLeftovers bool
 }
 
 // ShutdownMode selects what Close does with live environments.
@@ -88,9 +97,10 @@ const (
 	// ShutdownDisconnect stops the manager and leaves resources
 	// running for the next Open over the same Dir.
 	ShutdownDisconnect ShutdownMode = iota
-	// ShutdownDrain releases every live environment first (bounded
-	// by the Close context; unfinished releases stay durable
-	// operations for the next Open).
+	// ShutdownDrain releases every live environment first, the idle
+	// warm-pool ones included: created ones are destroyed, attached
+	// ones disconnected (bounded by the Close context; unfinished
+	// releases stay durable operations for the next Open).
 	ShutdownDrain
 )
 
@@ -101,6 +111,7 @@ type Filter struct {
 	Kind    envspec.Kind
 	State   envspec.State
 	Live    bool // only non-terminal
+	Warm    bool // only those idle in a warm pool
 }
 
 // Driver describes one registered runtime adapter.
@@ -214,6 +225,7 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 		Dir: cfg.Dir, ManagerID: managerID, Adapters: adapters,
 		Host: mon, Credentials: cfg.Credentials, Redactor: redactor, Signals: hub,
 		Profiles: cfg.Profiles, MutationPolicy: cfg.MutationPolicy,
+		EndLeftovers: cfg.EndLeftovers,
 	})
 	if err != nil {
 		hub.Close()

@@ -263,11 +263,6 @@ func (d *dirSink) AddDigest(path string, mode int64, digest string, size int64) 
 	return nil
 }
 
-// SingleFileSource is a one-entry Source (a blob).
-func SingleFileSource(name string, content []byte) envspec.Source {
-	return envspec.MemSource(map[string][]byte{name: content})
-}
-
 type singleFileSource struct {
 	name    string
 	content []byte

@@ -251,6 +251,9 @@ type agentEnvInfo struct {
 	Endpoints  map[string]string     `json:"endpoints,omitempty"`
 	Components []componentView       `json:"components,omitempty"`
 	Services   []envspec.ServiceInfo `json:"services,omitempty"`
+	// Warm marks an idle environment kept in a warm pool for reuse,
+	// held by no one.
+	Warm bool `json:"warm,omitempty"`
 }
 
 type componentView struct {
@@ -262,7 +265,8 @@ type componentView struct {
 
 func viewInfo(info envspec.Info) agentEnvInfo {
 	v := agentEnvInfo{Env: info.ID, Kind: string(info.Kind), Profile: info.Profile,
-		State: string(info.State), Workspace: info.Workspace, Image: info.Image, Endpoints: info.Endpoints, Services: info.Services}
+		State: string(info.State), Workspace: info.Workspace, Image: info.Image, Endpoints: info.Endpoints, Services: info.Services,
+		Warm: info.Warm}
 	if !info.Created.IsZero() {
 		v.AgeSeconds = time.Since(info.Created).Seconds()
 	}

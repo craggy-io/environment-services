@@ -60,6 +60,9 @@ type Resource struct {
 	EnvID    string
 	External string
 	Attached bool
+	// Foreign marks a resource another manager made: Discover reports
+	// it Foreign.
+	Foreign bool
 
 	mu          sync.Mutex
 	files       map[string][]byte
@@ -91,6 +94,18 @@ func (w *World) Get(name string) *Resource {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.resources[name]
+}
+
+// Plant adds a resource behind the manager's back, as one an earlier
+// run left (foreign false) or another manager made (foreign true).
+func (w *World) Plant(envID string, foreign bool) *Resource {
+	r := &Resource{Name: adapter.NameFor(envID), EnvID: envID, External: "fake-" + envID, Foreign: foreign,
+		files: map[string][]byte{}, modes: map[string]int64{},
+		snaps: map[string]map[string][]byte{}, envInjected: map[string]string{}}
+	w.mu.Lock()
+	w.resources[r.Name] = r
+	w.mu.Unlock()
+	return r
 }
 
 // Vanish removes a resource behind the manager's back.
@@ -290,7 +305,7 @@ func (a *Created) Discover(ctx context.Context, scope adapter.Scope) ([]adapter.
 		if scope.EnvID != "" && r.EnvID != scope.EnvID {
 			continue
 		}
-		out = append(out, adapter.Candidate{Ref: adapter.Ref{EnvID: r.EnvID, External: r.External, Name: r.Name}})
+		out = append(out, adapter.Candidate{Ref: adapter.Ref{EnvID: r.EnvID, External: r.External, Name: r.Name}, Foreign: r.Foreign})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Ref.Name < out[j].Ref.Name })
 	return out, nil
