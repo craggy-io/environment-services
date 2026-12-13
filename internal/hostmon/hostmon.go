@@ -48,7 +48,7 @@ type Monitor struct {
 
 	sampleMu       sync.Mutex
 	procs          map[int32]*process.Process
-	capFreeReserve bool // cap default OS free-RAM headroom to 4 GiB on large hosts
+	capFreeReserve bool // cap default OS free-RAM headroom to 2 GiB on large hosts
 }
 
 // New builds a Monitor. Start begins sampling.
@@ -166,8 +166,12 @@ func (m *Monitor) HostCapacity() envspec.HostCapacity {
 	freeReserve := int64(float64(s.MemTotalMB) * m.cfg.ReservePct)
 	// On large-RAM workstations (64-128 GiB), a flat 25% free-RAM reserve
 	// withholds 16-32 GiB of physically free RAM and blocks even tiny envs.
-	// Cap the default OS headroom at 4 GiB while honoring explicit ReservePct.
-	const defaultMaxFreeReserveMB = 4096
+	// Cap the default OS headroom at 2 GiB while honoring explicit ReservePct.
+	// The figure it is taken from is what the OS says is available, which is
+	// already net of what the OS itself holds. At 4 GiB, a 64 GiB workstation
+	// whose other programs left 7 GiB available queued a 3.5 GiB emulator for
+	// good: it wanted 7.6 GiB, and nothing said what it was waiting for.
+	const defaultMaxFreeReserveMB = 2048
 	if m.capFreeReserve && freeReserve > defaultMaxFreeReserveMB {
 		freeReserve = defaultMaxFreeReserveMB
 	}

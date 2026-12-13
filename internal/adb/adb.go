@@ -37,7 +37,19 @@ type Client struct {
 	ADBBin string
 
 	startMu sync.Mutex
+	// started is when dial last tried to bring the server up (under
+	// startMu), so a server that won't start isn't tried on every call.
+	started time.Time
+	// start stands in for StartServer in a test.
+	start func(context.Context) error
 }
+
+// defaultAddr is where `adb start-server` puts the server.
+const defaultAddr = "127.0.0.1:5037"
+
+// restartEvery is how often dial tries to start a server that isn't
+// listening.
+const restartEvery = 10 * time.Second
 
 // New builds a client for the local adb server.
 func New() *Client { return &Client{Addr: "127.0.0.1:5037", Timeout: 15 * time.Second} }
@@ -76,13 +88,56 @@ func clearHandshakeDeadline(ctx context.Context, conn net.Conn) {
 	}
 }
 
+// dial connects to the adb server, starting it first when nothing is
+// listening, as the adb command does for every request. Without that a
+// host that restarted has no server until something else happens to
+// start one, and every question asked of it meanwhile (is this
+// emulator still there?) has no answer: a release of an emulator that
+// went with the restart then never completes.
 func (c *Client) dial(ctx context.Context) (net.Conn, error) {
+	conn, err := c.dialOnce(ctx)
+	if err == nil || ctx.Err() != nil || !c.startsItsServer() {
+		return conn, err
+	}
+	if c.startDown(ctx) != nil {
+		return nil, err
+	}
+	return c.dialOnce(ctx)
+}
+
+// dialOnce connects to the adb server as it stands.
+func (c *Client) dialOnce(ctx context.Context) (net.Conn, error) {
 	addr := c.Addr
 	if addr == "" {
-		addr = "127.0.0.1:5037"
+		addr = defaultAddr
 	}
 	d := net.Dialer{Timeout: c.opTimeout()}
 	return d.DialContext(ctx, "tcp", addr)
+}
+
+// startsItsServer says whether this client's server is the one `adb
+// start-server` starts: the local default. A server elsewhere (a
+// test's, another host's) is not this client's to start.
+func (c *Client) startsItsServer() bool {
+	return c.start != nil || c.Addr == "" || c.Addr == defaultAddr
+}
+
+// startDown starts a server found not listening, at most once every
+// restartEvery.
+func (c *Client) startDown(ctx context.Context) error {
+	c.startMu.Lock()
+	recent := !c.started.IsZero() && time.Since(c.started) < restartEvery
+	if !recent {
+		c.started = time.Now()
+	}
+	c.startMu.Unlock()
+	if recent {
+		return errors.New("adb: the server was started a moment ago")
+	}
+	if c.start != nil {
+		return c.start(ctx)
+	}
+	return c.StartServer(ctx)
 }
 
 // request sends a length-prefixed service string and checks OKAY/FAIL.
@@ -170,7 +225,7 @@ func (c *Client) Devices(ctx context.Context) ([]Device, error) {
 
 // KillServer asks the adb server to exit (host:kill).
 func (c *Client) KillServer(ctx context.Context) error {
-	conn, err := c.dial(ctx)
+	conn, err := c.dialOnce(ctx)
 	if err != nil {
 		return err
 	}

@@ -344,7 +344,7 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 					RequestedCPUs: cost.CPUs, RequestedMemoryMB: cost.MemoryMB,
 					CapacityCPUs: pc.CPUs, CapacityMemoryMB: pc.MemoryMB,
 					ReservedCPUs: pc.ReservedCPUs, ReservedMemoryMB: pc.ReservedMemoryMB,
-					Message: fmt.Sprintf("queued for %s capacity", cost.Pool)})
+					Message: fmt.Sprintf("queued for %s capacity: needs %d MiB, %d MiB free", cost.Pool, cost.MemoryMB, pc.FreeMB)})
 			}
 			select {
 			case <-ctx.Done():

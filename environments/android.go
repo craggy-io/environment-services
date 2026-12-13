@@ -101,7 +101,9 @@ func (d *androidDevice) Shell(ctx context.Context, cmd string) (string, int, err
 	if err != nil {
 		return "", 0, err
 	}
-	return dev.Shell(ctx, cmd)
+	// As the shell user, as the interface says: on a device whose adbd
+	// is root the plain shell is not.
+	return dev.UserShell(ctx, cmd)
 }
 
 func (d *androidDevice) RootShell(ctx context.Context, cmd string) (string, int, error) {

@@ -193,6 +193,29 @@ func (d *Device) Shell(ctx context.Context, cmd string) (string, int, error) {
 	return d.tr.Run(ctx, d.cfg.Serial, cmd)
 }
 
+// UserShell runs a command as the shell user, whatever the device's root
+// mode: what a caller outside the environment is given as "the shell".
+//
+// Shell does not do that on a device whose adbd runs as root (RootADB):
+// there the plain shell is uid 0, which is right for this package's own
+// plumbing and wrong for anyone testing what the device allows. A root
+// shell opens a provider that is not exported and starts an activity
+// behind a permission, so a test run "as the shell user" reported a guard
+// as absent that an ordinary caller is stopped by.
+func (d *Device) UserShell(ctx context.Context, cmd string) (string, int, error) {
+	return d.tr.Run(ctx, d.cfg.Serial, d.UserCmd(cmd))
+}
+
+// UserCmd wraps a command line to run as the shell user: on a device
+// whose adbd is root it drops to uid 2000 (su keeps the shell's groups),
+// and anywhere else the plain shell is that user already.
+func (d *Device) UserCmd(cmd string) string {
+	if d.cfg.Root == envspec.RootADB {
+		return "su 2000 sh -c " + adbQuote(cmd)
+	}
+	return cmd
+}
+
 // RootShell runs a command as root (su or adbd-as-root, per mode).
 func (d *Device) RootShell(ctx context.Context, cmd string) (string, int, error) {
 	return d.tr.Run(ctx, d.cfg.Serial, d.RootCmd(cmd))
