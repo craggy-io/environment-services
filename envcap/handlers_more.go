@@ -51,7 +51,10 @@ func (s *set) buildAndroid() []capability {
 				if s.deps.Artifacts == nil || in.Artifact == "" {
 					return nil, &agentError{Code: "invalid", Message: "install needs an artifact", Hint: "pass the APK artifact id"}
 				}
-				op := s.operation(ctx, "env.android.install@1", "", in.Env, []string{in.Artifact})
+				op, opErr := s.operation(ctx, "env.android.install@1", "", in.Env, []string{in.Artifact})
+				if opErr != nil {
+					return nil, opErr
+				}
 				_, err = s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 					src, err := run.Source(ctx, in.Artifact)
 					if err != nil {
@@ -91,7 +94,10 @@ func (s *set) buildAndroid() []capability {
 				if s.deps.Artifacts == nil {
 					return map[string]any{"env": in.Env, "png_base64": base64.StdEncoding.EncodeToString(png)}, nil
 				}
-				op := s.operation(ctx, "env.android.screenshot@1", "", in.Env, nil)
+				op, opErr := s.operation(ctx, "env.android.screenshot@1", "", in.Env, nil)
+				if opErr != nil {
+					return nil, opErr
+				}
 				refs, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 					if err := run.Record(ctx, Evidence{Environment: in.Env}); err != nil {
 						return err
@@ -604,7 +610,9 @@ func (s *set) buildSignals() []capability {
 						}
 						envs = append(envs, ref)
 					}
-					op := s.operation(ctx, "signals.capture@1", "", in.Env, nil)
+					// A capture may cover environments that are gone; their
+					// references then carry no fencing identity.
+					op, _ := s.operation(ctx, "signals.capture@1", "", in.Env, nil)
 					if len(envs) > 0 {
 						op.Envs = envs
 						if op.Env == "" && len(envs) == 1 {
@@ -706,8 +714,8 @@ func (s *set) buildRules() []capability {
 				// without a bridge a content digest is the code ref.
 				codeRef := "sha256:rule-" + shortDigest(in.Source)
 				if s.deps.Artifacts != nil {
-					op := s.operation(ctx, "rules.load@1", "", "", nil)
-					refs, _ := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
+					op, _ := s.operation(ctx, "rules.load@1", "", "", nil) // no environment, so no identity to read
+					refs, runErr := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 						if err := run.Stage(ctx, "rule-source", func(sink envspec.Sink) error {
 							return sink.Add("rule.star", 0o100644, strings.NewReader(in.Source))
 						}); err != nil {
@@ -715,6 +723,11 @@ func (s *set) buildRules() []capability {
 						}
 						return run.Keep("rule-source")
 					})
+					if runErr != nil {
+						// Loading a rule whose source was not stored would
+						// leave a running rule nobody can trace to its code.
+						return nil, fmt.Errorf("rules.load: store rule source: %w", runErr)
+					}
 					if ref, ok := refs["rule-source"]; ok && ref.ID != "" {
 						codeRef = ref.ID
 					}

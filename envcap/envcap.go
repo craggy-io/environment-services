@@ -167,7 +167,15 @@ func (s *set) borrowJob(ctx context.Context, owner envspec.Owner) string {
 // ID is always set: a lifecycle handler that already started its
 // durable operation passes it as durableID; other runs mint a fresh
 // publication id here.
-func (s *set) operation(ctx context.Context, capID, durableID, envID string, inputs []string) Operation {
+//
+// It fails when the environment's fencing identity cannot be read: an
+// operation recorded without its generation and lease epoch would attach
+// its lineage to an environment reference nothing else uses, and the
+// environment's taint would silently not reach the artifacts it produced.
+// Callers that already hold the identity (a release result) or that
+// describe environments which may be gone (a signals capture over a past
+// window) may ignore the error and set the identity themselves.
+func (s *set) operation(ctx context.Context, capID, durableID, envID string, inputs []string) (Operation, error) {
 	op := Operation{
 		ID:         durableID,
 		Capability: capID,
@@ -179,16 +187,20 @@ func (s *set) operation(ctx context.Context, capID, durableID, envID string, inp
 		op.ID = envspec.NewID("op_")
 	}
 	op.JobID = s.jobID(ctx)
+	var identErr error
 	if envID != "" && s.deps.Manager != nil {
-		if ident, err := s.deps.Manager.EnvIdentity(envID); err == nil {
+		ident, err := s.deps.Manager.EnvIdentity(envID)
+		if err == nil {
 			op.Generation = ident.Generation
 			op.LeaseEpoch = ident.LeaseEpoch
+		} else {
+			identErr = fmt.Errorf("%s: read identity of environment %s: %w", capID, envID, err)
 		}
 	}
 	if envID != "" {
 		op.Envs = []EnvIdentityRef{{Env: envID, Generation: op.Generation, LeaseEpoch: op.LeaseEpoch}}
 	}
-	return op
+	return op, identErr
 }
 
 // envOwned resolves an environment the caller may act on: theirs by

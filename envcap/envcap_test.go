@@ -20,12 +20,13 @@ import (
 // --- in-memory fake Artifacts port (Stage/Keep) ---
 
 type fakeArtifacts struct {
-	mu    sync.Mutex
-	byID  map[string]*envspec.MemSink
-	n     int
-	evid  []envcap.Evidence
-	ops   []envcap.Operation
-	keptN []string // names kept, in order
+	mu     sync.Mutex
+	byID   map[string]*envspec.MemSink
+	n      int
+	evid   []envcap.Evidence
+	ops    []envcap.Operation
+	keptN  []string // names kept, in order
+	runErr error    // when set, Run fails without running fn
 }
 
 func newFakeArtifacts() *fakeArtifacts {
@@ -56,7 +57,11 @@ func (a *fakeArtifacts) publish(name string, sink *envspec.MemSink) envcap.Ref {
 func (a *fakeArtifacts) Run(ctx context.Context, op envcap.Operation, fn func(context.Context, envcap.ArtifactRun) error) (map[string]envcap.Ref, error) {
 	a.mu.Lock()
 	a.ops = append(a.ops, op)
+	runErr := a.runErr
 	a.mu.Unlock()
+	if runErr != nil {
+		return nil, runErr
+	}
 	run := &fakeRun{a: a, staged: map[string]*envspec.MemSink{}, kept: map[string]envcap.Ref{}}
 	err := fn(ctx, run)
 	if err != nil && len(run.kept) > 0 {
@@ -121,6 +126,7 @@ type fakeManager struct {
 	typed       []string
 	borrowed    []string
 	rulesLoaded int
+	identErr    error
 }
 
 type fakeEnv struct {
@@ -204,6 +210,9 @@ func (f *fakeManager) EnvInfo(id string) (envspec.Info, error) {
 }
 
 func (f *fakeManager) EnvIdentity(id string) (envcap.EnvIdentity, error) {
+	if f.identErr != nil {
+		return envcap.EnvIdentity{}, f.identErr
+	}
 	if _, err := f.env(id); err != nil {
 		return envcap.EnvIdentity{}, err
 	}
@@ -1191,5 +1200,37 @@ func TestAuthAndValidationAndExecTimeout(t *testing.T) {
 	}
 	if mgr2.rulesLoaded != 0 {
 		t.Fatalf("LoadRule was called despite owner failure")
+	}
+}
+
+// An operation on a live environment is not recorded without that
+// environment's fencing identity, and a rule is not loaded when its source
+// could not be stored.
+func TestOperationsFailClosedOnIdentityAndRuleStoreErrors(t *testing.T) {
+	reg, mgr, art := setupSet(t)
+	prov := call(t, reg, "env.provision", map[string]any{"profile": "linux-tools", "key": "ident"})
+	envID, _ := prov["env"].(string)
+	if envID == "" {
+		t.Fatalf("provision = %v", prov)
+	}
+
+	mgr.identErr = errors.New("identity store unreachable")
+	before := len(art.ops)
+	in, _ := json.Marshal(map[string]any{"env": envID, "path": "/work", "name": "ws"})
+	if _, err := reg.Invoke(context.Background(), "env.pull", in); err == nil || !strings.Contains(err.Error(), "identity") {
+		t.Fatalf("env.pull with an unreadable identity: want an identity error, got %v", err)
+	}
+	if len(art.ops) != before {
+		t.Fatalf("env.pull recorded an artifact operation without the environment's identity: %+v", art.ops[before:])
+	}
+	mgr.identErr = nil
+
+	art.runErr = errors.New("artifact store is read-only")
+	loadedBefore := mgr.rulesLoaded
+	if _, err := reg.Invoke(context.Background(), "rules.load", []byte(`{"source":"rule(name='x',version=1)"}`)); err == nil || !strings.Contains(err.Error(), "store rule source") {
+		t.Fatalf("rules.load with a failing artifact store: want a store error, got %v", err)
+	}
+	if mgr.rulesLoaded != loadedBefore {
+		t.Fatal("rules.load loaded a rule whose source was not stored")
 	}
 }

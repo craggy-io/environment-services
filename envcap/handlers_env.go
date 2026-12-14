@@ -466,7 +466,9 @@ func (s *set) handleRelease(ctx context.Context, call *call) (any, error) {
 		return nil, err
 	}
 	if s.deps.Artifacts != nil {
-		op := s.operation(ctx, "env.release@1", res.OperationID, in.Env, nil)
+		// The environment is already released, so its identity comes
+		// from the release result, not from a lookup.
+		op, _ := s.operation(ctx, "env.release@1", res.OperationID, in.Env, nil)
 		op.Generation = res.Generation
 		op.LeaseEpoch = res.LeaseEpoch
 		op.Envs = []EnvIdentityRef{{Env: in.Env, Generation: res.Generation, LeaseEpoch: res.LeaseEpoch}}
@@ -594,7 +596,10 @@ func shellArgv(kind envspec.Kind, line string) []string {
 }
 
 func (s *set) storeExecOutput(ctx context.Context, envID, image string, res ExecResult) (map[string]Ref, error) {
-	op := s.operation(ctx, "env.exec@1", "", envID, nil)
+	op, opErr := s.operation(ctx, "env.exec@1", "", envID, nil)
+	if opErr != nil {
+		return nil, opErr
+	}
 	return s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 		_ = run.Record(ctx, Evidence{Environment: envID, Image: image, Collector: res.ProcID})
 		if len(res.Stdout) > 0 {
@@ -750,7 +755,10 @@ func (s *set) handlePush(ctx context.Context, call *call) (any, error) {
 		if s.deps.Artifacts == nil || in.Artifact == "" {
 			return nil, &agentError{Code: "unavailable", Message: "env.push needs an artifact (or inline content)", Hint: "pass an artifact id"}
 		}
-		op := s.operation(ctx, "env.push@1", "", in.Env, []string{in.Artifact})
+		op, opErr := s.operation(ctx, "env.push@1", "", in.Env, []string{in.Artifact})
+		if opErr != nil {
+			return nil, opErr
+		}
 		_, err = s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 			src, err := run.Source(ctx, in.Artifact)
 			if err != nil {
@@ -799,7 +807,10 @@ func (s *set) handlePull(ctx context.Context, call *call) (any, error) {
 		name = "pull"
 	}
 	var st envspec.TransferStats
-	op := s.operation(ctx, "env.pull@1", "", in.Env, in.DerivedFrom)
+	op, opErr := s.operation(ctx, "env.pull@1", "", in.Env, in.DerivedFrom)
+	if opErr != nil {
+		return nil, opErr
+	}
 	refs, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 		if err := run.Record(ctx, Evidence{Environment: in.Env, Image: info.Image}); err != nil {
 			return err
@@ -849,7 +860,10 @@ func (s *set) handleSnapshotSave(ctx context.Context, call *call) (any, error) {
 		return nil, err
 	}
 	if s.deps.Artifacts != nil {
-		op := s.operation(ctx, "env.snapshot.save@1", "", in.Env, nil)
+		op, opErr := s.operation(ctx, "env.snapshot.save@1", "", in.Env, nil)
+		if opErr != nil {
+			return nil, opErr
+		}
 		if _, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 			return run.Record(ctx, Evidence{Environment: in.Env, Snapshot: in.Name})
 		}); err != nil {
@@ -871,7 +885,10 @@ func (s *set) handleSnapshotLoad(ctx context.Context, call *call) (any, error) {
 		return nil, err
 	}
 	if s.deps.Artifacts != nil {
-		op := s.operation(ctx, "env.snapshot.load@1", "", in.Env, nil)
+		op, opErr := s.operation(ctx, "env.snapshot.load@1", "", in.Env, nil)
+		if opErr != nil {
+			return nil, opErr
+		}
 		if _, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 			return run.Record(ctx, Evidence{Environment: in.Env, Snapshot: in.Name})
 		}); err != nil {
