@@ -62,7 +62,10 @@ func (s *set) buildAndroid() []capability {
 						return err
 					}
 					defer rc.Close()
-					return dev.Install(ctx, rc, in.Replace)
+					if err := dev.Install(ctx, rc, in.Replace); err != nil {
+						return err
+					}
+					return run.Record(ctx, Evidence{Environment: in.Env})
 				})
 				if err != nil {
 					return nil, err
@@ -90,7 +93,9 @@ func (s *set) buildAndroid() []capability {
 				}
 				op := s.operation(ctx, "env.android.screenshot@1", "", in.Env, nil)
 				refs, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
-					_ = run.Record(ctx, Evidence{Environment: in.Env})
+					if err := run.Record(ctx, Evidence{Environment: in.Env}); err != nil {
+						return err
+					}
 					if err := run.Stage(ctx, "screenshot", func(sink envspec.Sink) error {
 						return sink.Add("screen.png", 0o100644, bytes.NewReader(png))
 					}); err != nil {
@@ -587,9 +592,31 @@ func (s *set) buildSignals() []capability {
 					if name == "" {
 						name = "capture"
 					}
+					var envs []EnvIdentityRef
+					for _, src := range sel.Sources {
+						if src == "" || src == "host" || src == noSignalsSource {
+							continue
+						}
+						ref := EnvIdentityRef{Env: src}
+						if ident, ierr := s.deps.Manager.EnvIdentity(src); ierr == nil {
+							ref.Generation = ident.Generation
+							ref.LeaseEpoch = ident.LeaseEpoch
+						}
+						envs = append(envs, ref)
+					}
 					op := s.operation(ctx, "signals.capture@1", "", in.Env, nil)
+					if len(envs) > 0 {
+						op.Envs = envs
+						if op.Env == "" && len(envs) == 1 {
+							op.Env = envs[0].Env
+							op.Generation = envs[0].Generation
+							op.LeaseEpoch = envs[0].LeaseEpoch
+						}
+					}
 					refs, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
-						_ = run.Record(ctx, Evidence{Range: capObj.ID()})
+						if err := run.Record(ctx, Evidence{Range: capObj.ID()}); err != nil {
+							return err
+						}
 						if err := stageTree(ctx, run, name, capObj.Source()); err != nil {
 							return err
 						}

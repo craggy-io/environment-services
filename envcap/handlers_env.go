@@ -465,6 +465,17 @@ func (s *set) handleRelease(ctx context.Context, call *call) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.deps.Artifacts != nil {
+		op := s.operation(ctx, "env.release@1", res.OperationID, in.Env, nil)
+		op.Generation = res.Generation
+		op.LeaseEpoch = res.LeaseEpoch
+		op.Envs = []EnvIdentityRef{{Env: in.Env, Generation: res.Generation, LeaseEpoch: res.LeaseEpoch}}
+		if _, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
+			return run.Record(ctx, Evidence{Environment: in.Env})
+		}); err != nil {
+			return nil, err
+		}
+	}
 	call.opid = res.OperationID
 	out := map[string]any{"released": in.Env}
 	return s.stampLifecycle(ctx, out, res), nil
@@ -746,7 +757,10 @@ func (s *set) handlePush(ctx context.Context, call *call) (any, error) {
 				return err
 			}
 			st, err = s.deps.Manager.Push(ctx, in.Env, src, dst)
-			return err
+			if err != nil {
+				return err
+			}
+			return run.Record(ctx, Evidence{Environment: in.Env, Image: info.Image, Path: dst})
 		})
 		if err != nil {
 			return nil, err
@@ -756,9 +770,10 @@ func (s *set) handlePush(ctx context.Context, call *call) (any, error) {
 }
 
 type pullIn struct {
-	Env  string `json:"env" jsonschema:"environment id (env_…) from env.provision, env.list or env.status"`
-	Path string `json:"path" jsonschema:"file or directory to copy out"`
-	Name string `json:"name,omitempty" jsonschema:"name of the new artifact"`
+	Env         string   `json:"env" jsonschema:"environment id (env_…) from env.provision, env.list or env.status"`
+	Path        string   `json:"path" jsonschema:"file or directory to copy out"`
+	Name        string   `json:"name,omitempty" jsonschema:"name of the new artifact"`
+	DerivedFrom []string `json:"derived_from,omitempty" jsonschema:"optional artifact ids this pulled output was derived from"`
 }
 
 func (s *set) handlePull(ctx context.Context, call *call) (any, error) {
@@ -784,7 +799,7 @@ func (s *set) handlePull(ctx context.Context, call *call) (any, error) {
 		name = "pull"
 	}
 	var st envspec.TransferStats
-	op := s.operation(ctx, "env.pull@1", "", in.Env, nil)
+	op := s.operation(ctx, "env.pull@1", "", in.Env, in.DerivedFrom)
 	refs, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 		if err := run.Record(ctx, Evidence{Environment: in.Env, Image: info.Image}); err != nil {
 			return err
@@ -833,6 +848,14 @@ func (s *set) handleSnapshotSave(ctx context.Context, call *call) (any, error) {
 	if err := s.deps.Manager.Snapshot(ctx, in.Env, in.Name); err != nil {
 		return nil, err
 	}
+	if s.deps.Artifacts != nil {
+		op := s.operation(ctx, "env.snapshot.save@1", "", in.Env, nil)
+		if _, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
+			return run.Record(ctx, Evidence{Environment: in.Env, Snapshot: in.Name})
+		}); err != nil {
+			return nil, err
+		}
+	}
 	return map[string]any{"env": in.Env, "snapshot": in.Name, "saved": true}, nil
 }
 
@@ -846,6 +869,14 @@ func (s *set) handleSnapshotLoad(ctx context.Context, call *call) (any, error) {
 	}
 	if err := s.deps.Manager.Restore(ctx, in.Env, in.Name); err != nil {
 		return nil, err
+	}
+	if s.deps.Artifacts != nil {
+		op := s.operation(ctx, "env.snapshot.load@1", "", in.Env, nil)
+		if _, err := s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
+			return run.Record(ctx, Evidence{Environment: in.Env, Snapshot: in.Name})
+		}); err != nil {
+			return nil, err
+		}
 	}
 	return map[string]any{"env": in.Env, "snapshot": in.Name, "restored": true}, nil
 }

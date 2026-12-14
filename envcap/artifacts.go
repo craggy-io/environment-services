@@ -12,13 +12,22 @@ import (
 	"github.com/craggy-io/environment-services/envspec"
 )
 
+// EnvIdentityRef fences one environment incarnation (env ID + generation + lease epoch).
+type EnvIdentityRef struct {
+	Env        string
+	Generation int64
+	LeaseEpoch int64
+}
+
 // Operation is the identity of one artifact-producing operation.
 // ID is always set: for lifecycle capabilities it is the durable
 // lifecycle operation; for artifact runs minted here it is the
 // publication identity the bridge records. JobID is the registry
 // job (registry.JobIDFrom) — never the owner's job — and Parent is
 // the parent operation id from WithParentOperation. Env, Generation
-// and LeaseEpoch fence the run to one environment incarnation.
+// and LeaseEpoch fence the run to one environment incarnation; Envs
+// carries every involved environment incarnation (for multi-source
+// operations such as signals.capture).
 type Operation struct {
 	ID         string
 	Capability string // exact name@version
@@ -27,6 +36,7 @@ type Operation struct {
 	Env        string
 	Generation int64
 	LeaseEpoch int64
+	Envs       []EnvIdentityRef
 	Inputs     []string
 }
 
@@ -37,6 +47,8 @@ type Evidence struct {
 	Collector   string
 	RuleCode    string
 	Range       string
+	Path        string
+	Snapshot    string
 }
 
 // Ref is one published artifact output.

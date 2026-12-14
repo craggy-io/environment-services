@@ -185,6 +185,9 @@ func (s *set) operation(ctx context.Context, capID, durableID, envID string, inp
 			op.LeaseEpoch = ident.LeaseEpoch
 		}
 	}
+	if envID != "" {
+		op.Envs = []EnvIdentityRef{{Env: envID, Generation: op.Generation, LeaseEpoch: op.LeaseEpoch}}
+	}
 	return op
 }
 
