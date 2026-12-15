@@ -274,7 +274,7 @@ func (i *Instance) InjectFile(ctx context.Context, p string, value []byte) error
 	// where nothing sees it, so the file is written from inside: the
 	// content goes in on standard input and is in no argument.
 	proc, err := i.Exec(ctx, adapter.OpContext{EnvID: i.envID}, adapter.ExecCmd{
-		Argv: []string{"sh", "-c", `umask 077 && cat > "$0" && chmod 400 "$0"`, clean}, User: "root", Stdin: bytes.NewReader(value)})
+		Argv: []string{"sh", "-c", `umask 077 && rm -f "$0" && cat > "$0" && chmod 400 "$0"`, clean}, User: "root", Stdin: bytes.NewReader(value)})
 	if err != nil {
 		return err
 	}
