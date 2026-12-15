@@ -124,9 +124,12 @@ type fakeManager struct {
 	execFn      func(envID string, argv []string) envcap.ExecResult
 	execErr     error
 	typed       []string
+	injected    []string
 	borrowed    []string
 	rulesLoaded int
 	identErr    error
+	redactFn    func(string) string
+	dev         *fakeDevice
 }
 
 type fakeEnv struct {
@@ -412,12 +415,59 @@ func (f *fakeManager) PoolCapacities() []envspec.PoolCapacity {
 
 // --- fake android/signals/rules ---
 
-type fakeDevice struct{ installed string }
+type fakeDevice struct {
+	serial      string
+	installed   string
+	packages    map[string]envspec.PackageSnapshot
+	shellOut    string
+	shellExit   int
+	lastRoot    bool
+	started     []string
+	stopped     []string
+	uninstalled []string
+	backupErr   error
+	backupObjs  []envspec.BackupObject
+}
 
+func (d *fakeDevice) Serial() string {
+	if d.serial != "" {
+		return d.serial
+	}
+	return "emulator-5554"
+}
+func (d *fakeDevice) Shell(ctx context.Context, cmd string) (string, int, error) {
+	d.lastRoot = false
+	if d.shellOut != "" {
+		return d.shellOut, d.shellExit, nil
+	}
+	return "shell:" + cmd, d.shellExit, nil
+}
+func (d *fakeDevice) RootShell(ctx context.Context, cmd string) (string, int, error) {
+	d.lastRoot = true
+	if d.shellOut != "" {
+		return d.shellOut, d.shellExit, nil
+	}
+	return "root:" + cmd, d.shellExit, nil
+}
 func (d *fakeDevice) Install(ctx context.Context, apk io.Reader, replace bool) error {
 	b, err := io.ReadAll(apk)
 	d.installed = string(b)
 	return err
+}
+func (d *fakeDevice) Uninstall(ctx context.Context, pkg string) error {
+	d.uninstalled = append(d.uninstalled, pkg)
+	if d.packages != nil {
+		delete(d.packages, pkg)
+	}
+	return nil
+}
+func (d *fakeDevice) StartApp(ctx context.Context, pkg string) error {
+	d.started = append(d.started, pkg)
+	return nil
+}
+func (d *fakeDevice) ForceStop(ctx context.Context, pkg string) error {
+	d.stopped = append(d.stopped, pkg)
+	return nil
 }
 func (d *fakeDevice) Screenshot(ctx context.Context) ([]byte, error) {
 	return []byte("PNGDATA"), nil
@@ -428,6 +478,65 @@ func (d *fakeDevice) Swipe(ctx context.Context, a, b, c, e, ms int) error {
 }
 func (d *fakeDevice) KeyEvent(ctx context.Context, code int) error { return nil }
 func (d *fakeDevice) Text(ctx context.Context, text string) error  { return nil }
+func (d *fakeDevice) PackageSnapshot(ctx context.Context, pkg string) (envspec.PackageSnapshot, error) {
+	if d.packages != nil {
+		if snap, ok := d.packages[pkg]; ok {
+			return snap, nil
+		}
+	}
+	return envspec.PackageSnapshot{Package: pkg, Installed: false}, nil
+}
+func (d *fakeDevice) ApplyPackageSequenceAndAction(ctx context.Context, steps []envspec.PackageMutation, action envspec.PackageAction) (envspec.PackageSequenceActionReceipt, error) {
+	receipt := envspec.PackageSequenceActionReceipt{
+		Sequence: envspec.PackageSequenceReceipt{
+			Steps: make([]envspec.PackageMutationReceipt, 0, len(steps)),
+		},
+		Action: envspec.PackageActionReceipt{
+			Package:  action.Package,
+			Activity: action.Activity,
+			Result:   action.Command,
+		},
+	}
+	for i, st := range steps {
+		if st.Operation == "install" && d.packages != nil {
+			d.packages[st.Package] = envspec.PackageSnapshot{Package: st.Package, Installed: true, UID: 10123}
+		}
+		if st.Operation == "uninstall" && d.packages != nil {
+			delete(d.packages, st.Package)
+		}
+		receipt.Sequence.Steps = append(receipt.Sequence.Steps, envspec.PackageMutationReceipt{
+			Index:     i,
+			Operation: st.Operation,
+			Package:   st.Package,
+		})
+	}
+	return receipt, nil
+}
+func (d *fakeDevice) BackupToLocalTransport(ctx context.Context, pkg string) (envspec.BackupReceipt, error) {
+	rec := envspec.BackupReceipt{Package: pkg, Objects: d.backupObjs}
+	if d.backupErr != nil {
+		return rec, d.backupErr
+	}
+	return rec, nil
+}
+
+func (f *fakeManager) TransferEnv(id string, to envspec.Owner) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, err := f.env(id)
+	if err != nil {
+		return err
+	}
+	e.info.Owner = to
+	return nil
+}
+
+func (f *fakeManager) RedactString(s string) string {
+	if f.redactFn != nil {
+		return f.redactFn(s)
+	}
+	return s
+}
 
 func (f *fakeManager) Android(id string) (envcap.AndroidDevice, error) {
 	e, err := f.env(id)
@@ -437,6 +546,9 @@ func (f *fakeManager) Android(id string) (envcap.AndroidDevice, error) {
 	if e.info.Kind != envspec.Android {
 		return nil, fmt.Errorf("%w: not an android env", envspec.ErrInvalid)
 	}
+	if f.dev != nil {
+		return f.dev, nil
+	}
 	return &fakeDevice{}, nil
 }
 
@@ -445,6 +557,22 @@ func (f *fakeManager) TypeSecret(ctx context.Context, envID, leaseID, field stri
 		return err
 	}
 	f.typed = append(f.typed, leaseID+"/"+field) // never the value
+	return nil
+}
+
+func (f *fakeManager) TypeSecretHandle(ctx context.Context, envID, handle, field string, once bool) error {
+	if _, err := f.env(envID); err != nil {
+		return err
+	}
+	f.typed = append(f.typed, "handle:"+handle+"/"+field)
+	return nil
+}
+
+func (f *fakeManager) InjectCredential(ctx context.Context, envID string, req envspec.CredRequest) error {
+	if _, err := f.env(envID); err != nil {
+		return err
+	}
+	f.injected = append(f.injected, envID+":"+req.Cred+"->"+req.Deliver)
 	return nil
 }
 

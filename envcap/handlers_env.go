@@ -18,7 +18,10 @@ type profileOut struct {
 	Name        string   `json:"name"`
 	Kind        string   `json:"kind"`
 	Description string   `json:"description,omitempty"`
+	Image       string   `json:"image,omitempty"`
+	Network     string   `json:"network,omitempty"`
 	Networks    []string `json:"networks,omitempty"`
+	Digest      string   `json:"digest,omitempty"`
 	MaxCPUs     float64  `json:"max_cpus,omitempty"`
 	MaxMemoryMB int64    `json:"max_memory_mb,omitempty"`
 	Ready       *bool    `json:"ready,omitempty"`
@@ -36,12 +39,12 @@ func (s *set) build() []capability {
 	add(capability{Name: "env.profiles.list", Version: 1, Effects: "readonly", Tags: []string{"agent"},
 		Description: "List environment profiles with when to choose each one. ready:false gives the reason in not_ready. Android-physical is for env.attach; other profiles are for env.provision.",
 		Handler:     s.handleProfilesList})
-	add(capability{Name: "env.provision", Version: 1, Effects: "long", Tags: []string{"agent"},
+	add(capability{Name: "env.provision", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 		Description: "Create a ready-to-use environment from a profile. One call: booted, set up, nothing else to do. Optional key makes retries safe. Android emulators boot headless (background); pass foreground:true only when a person needs to watch the emulator window. A provision that fails leaves nothing to release.",
 		Input:       inputSchema[provisionIn](),
 		Check:       s.checkManager,
 		Handler:     s.handleProvision})
-	add(capability{Name: "env.attach", Version: 1, Effects: "long", Tags: []string{"agent"},
+	add(capability{Name: "env.attach", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 		Description: "Lease an existing USB Android device by ADB serial. By default no root or Frida setup is requested. To instrument a rooted device, pass root:magisk (or adb) and frida:true; this may push and start frida-server. Releasing disconnects without wiping apps or data. Optional key makes retries safe.",
 		Input:       inputSchema[attachIn](),
 		Check:       s.checkManager,
@@ -51,32 +54,41 @@ func (s *set) build() []capability {
 	add(capability{Name: "env.get", Version: 1, Effects: "readonly", Tags: []string{"agent"},
 		Description: "One environment's state, workspace and component health.",
 		Input:       inputSchema[envIDIn](), Handler: s.handleGet})
-	add(capability{Name: "env.release", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+	add(capability{Name: "env.release", Version: 1, Effects: "mutating", Idempotent: true, OpenWorld: true, Tags: []string{"agent"},
 		Description: "Release an environment. An attached physical device is disconnected without wiping its apps or data. A created environment is destroyed, except when its profile keeps one warm for reuse (the Android emulator profiles) and its warm pool has room: then it is reset (apps installed since boot removed, settings restored) and kept idle, held by no one, listed by env.list as warm until the next env.provision of that profile claims it. A warm environment is destroyed when the environments subsystem or its core stops, or when the machine runs short of memory. Idempotent.",
 		Input:       inputSchema[envIDIn](), Handler: s.handleRelease})
-	add(capability{Name: "env.keepalive", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+	add(capability{Name: "env.reset", Version: 1, Effects: "mutating", Idempotent: true, OpenWorld: true, Tags: []string{"agent"},
+		Description: "Release every environment this owner/session holds (returning any borrowed environments to their lender first), so subsequent runs start fresh from pinned profiles.",
+		Input:       inputSchema[resetIn](), Handler: s.handleReset})
+	add(capability{Name: "env.lend", Version: 1, Effects: "mutating", Idempotent: true, OpenWorld: true, Tags: []string{"agent"},
+		Description: "Lend environments held by this session to another lab/session (for example a trial lab), or with back:true take them back.",
+		Input:       inputSchema[lendIn](), Handler: s.handleLend})
+	add(capability{Name: "env.inject", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
+		Description: "Inject a host-permitted target credential handle into a running environment as an environment variable (env:NAME) or 0400 file (file:/path) without exposing the secret value to the caller.",
+		Input:       inputSchema[injectIn](), Handler: s.handleInject})
+	add(capability{Name: "env.keepalive", Version: 1, Effects: "mutating", Idempotent: true, OpenWorld: true, Tags: []string{"agent"},
 		Description: "Extend an environment's holder lease. This is the only renewal: using an environment does not renew it.",
 		Input:       inputSchema[envIDIn](), Handler: s.handleKeepalive})
-	add(capability{Name: "env.exec", Version: 1, Effects: "long", Tags: []string{"agent", "exec"},
+	add(capability{Name: "env.exec", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent", "exec"},
 		Description: "Run a command in an environment to completion. argv runs directly; cmd uses cmd.exe on a Windows host or sh elsewhere. Output also streams to env.process@1 under the returned proc id; the inline tail caps at 64KiB and full output is stored as artifacts when larger.",
 		Input:       inputSchema[execIn](),
 		Handler:     s.handleExec})
-	add(capability{Name: "env.fs.list", Version: 1, Effects: "readonly", Tags: []string{"agent"},
+	add(capability{Name: "env.fs.list", Version: 1, Effects: "readonly", OpenWorld: true, Tags: []string{"agent"},
 		Description: "List files in an environment path (bounded, with totals).",
 		Input:       inputSchema[fsListIn](), Handler: s.handleFSList})
-	add(capability{Name: "env.fs.stat", Version: 1, Effects: "readonly", Tags: []string{"agent"},
+	add(capability{Name: "env.fs.stat", Version: 1, Effects: "readonly", OpenWorld: true, Tags: []string{"agent"},
 		Description: "Stat one environment path.",
 		Input:       inputSchema[fsStatIn](), Handler: s.handleFSStat})
-	add(capability{Name: "env.push", Version: 1, Effects: "long", Tags: []string{"agent"},
+	add(capability{Name: "env.push", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 		Description: "Copy an artifact tree into an environment path. Defaults to in/ in the workspace.",
 		Input:       inputSchema[pushIn](), Handler: s.handlePush})
-	add(capability{Name: "env.pull", Version: 1, Effects: "long", Tags: []string{"agent"},
+	add(capability{Name: "env.pull", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 		Description: "Copy an environment path out into a new artifact.",
 		Input:       inputSchema[pullIn](), Handler: s.handlePull})
-	add(capability{Name: "env.snapshot.save", Version: 1, Effects: "long", Tags: []string{"agent"},
+	add(capability{Name: "env.snapshot.save", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 		Description: "Save an environment snapshot (emulator snapshot / container commit).",
 		Input:       inputSchema[snapIn](), Handler: s.handleSnapshotSave})
-	add(capability{Name: "env.snapshot.load", Version: 1, Effects: "long", Tags: []string{"agent"},
+	add(capability{Name: "env.snapshot.load", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 		Description: "Restore an environment snapshot.",
 		Input:       inputSchema[snapIn](), Handler: s.handleSnapshotLoad})
 	add(capability{Name: "env.snapshot.list", Version: 1, Effects: "readonly", Tags: []string{"agent"},
@@ -197,6 +209,8 @@ func (s *set) handleProfilesList(ctx context.Context, call *call) (any, error) {
 	out := []profileOut{}
 	for _, p := range s.deps.Manager.Profiles() {
 		po := profileOut{Name: p.Name, Kind: string(p.Kind), Description: p.Description,
+			Image: p.Image, Network: string(p.Network),
+			Digest:  p.Labels["craggy.profile_digest"],
 			MaxCPUs: p.MaxResources.CPUs, MaxMemoryMB: p.MaxResources.MemoryMB}
 		for _, n := range p.AllowNetworks {
 			po.Networks = append(po.Networks, string(n))
@@ -323,6 +337,11 @@ func (s *set) handleProvision(ctx context.Context, call *call) (any, error) {
 			return nil, &agentError{Code: "invalid",
 				Message: fmt.Sprintf("unknown profile %q", in.Profile),
 				Hint:    "env.profiles.list lists the profiles and when to choose each"}
+		}
+	}
+	if in.Profile != "" && in.Key != "" {
+		if out, ok := s.borrowedProvision(owner, in.Profile, in.Key); ok {
+			return out, nil
 		}
 	}
 	spec := envspec.Spec{Profile: in.Profile, Key: in.Key}
@@ -452,6 +471,13 @@ func (s *set) handleRelease(ctx context.Context, call *call) (any, error) {
 	}
 	if !envspec.HasPrefix(in.Env, "env_") {
 		return nil, &agentError{Code: "invalid", Message: fmt.Sprintf("%q is not an environment ID (want env_…)", in.Env)}
+	}
+	owner, err := s.owner(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if out, ok := s.keepBorrowedRelease(owner, in.Env); ok {
+		return out, nil
 	}
 	if _, _, err := s.envOwned(ctx, in.Env); err != nil {
 		// Not held: release is still a no-op success when the env is

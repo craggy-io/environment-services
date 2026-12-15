@@ -35,8 +35,8 @@ func (s *set) deviceOf(ctx context.Context, envID string) (AndroidDevice, error)
 }
 
 func (s *set) buildAndroid() []capability {
-	return []capability{
-		{Name: "env.android.install", Version: 1, Effects: "long", Tags: []string{"agent"},
+	caps := []capability{
+		{Name: "env.android.install", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Install an APK artifact on an Android environment.",
 			Input:       inputSchema[androidInstallIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -75,7 +75,7 @@ func (s *set) buildAndroid() []capability {
 				}
 				return map[string]any{"env": in.Env, "installed": true}, nil
 			}},
-		{Name: "env.android.screenshot", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+		{Name: "env.android.screenshot", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Capture the screen; returns a PNG artifact.",
 			Input:       inputSchema[envIDIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -114,7 +114,7 @@ func (s *set) buildAndroid() []capability {
 				}
 				return map[string]any{"env": in.Env, "artifact": refs["screenshot"].ID}, nil
 			}},
-		{Name: "env.android.input", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+		{Name: "env.android.input", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Send input: {tap:[x,y]} | {swipe:[x1,y1,x2,y2,ms]} | {keycode:n} | {text:\"...\"}.",
 			Input:       inputSchema[androidInputIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -147,8 +147,8 @@ func (s *set) buildAndroid() []capability {
 				}
 				return map[string]any{"env": in.Env, "sent": true}, nil
 			}},
-		{Name: "env.android.type-secret", Version: 1, Effects: "mutating", Tags: []string{"agent"},
-			Description: "Type one secret field of a leased credential into the focused field. You never see the value. The lease comes from core.credentials.lease, taken for the use " + envspec.UseLogin + " (or " + envspec.UseAndroidAccount + " to sign the device in to the account) with the holder env:<this environment's id>; a lease taken for " + envspec.UseInject + " is refused.",
+		{Name: "env.android.type-secret", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
+			Description: "Type one secret field of a credential lease or host-permitted credential handle into the focused field. You never see the value. Pass either handle (scoped via policy.credential_handles) or lease (lease_… held by env:<this environment's id> for " + envspec.UseLogin + " or " + envspec.UseAndroidAccount + ").",
 			Input:       inputSchema[typeSecretIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
 				var in typeSecretIn
@@ -158,18 +158,29 @@ func (s *set) buildAndroid() []capability {
 				if err := requireManager(s); err != nil {
 					return nil, err
 				}
-				if !envspec.HasPrefix(in.Lease, "lease_") {
+				hasLease := strings.TrimSpace(in.Lease) != ""
+				hasHandle := strings.TrimSpace(in.Handle) != ""
+				if hasLease == hasHandle {
+					return nil, &agentError{Code: "invalid", Message: "env.android.type-secret requires exactly one of lease or handle"}
+				}
+				if hasLease && !envspec.HasPrefix(in.Lease, "lease_") {
 					return nil, &agentError{Code: "invalid", Message: fmt.Sprintf("%q is not a lease ID (want lease_…)", in.Lease)}
 				}
 				if _, _, err := s.envOwned(ctx, in.Env); err != nil {
 					return nil, err
+				}
+				if hasHandle {
+					if err := s.deps.Manager.TypeSecretHandle(ctx, in.Env, strings.TrimSpace(in.Handle), in.Field, in.Once); err != nil {
+						return nil, err
+					}
+					return map[string]any{"env": in.Env, "handle": strings.TrimSpace(in.Handle), "typed": in.Field}, nil
 				}
 				if err := s.deps.Manager.TypeSecret(ctx, in.Env, in.Lease, in.Field, in.Once); err != nil {
 					return nil, err
 				}
 				return map[string]any{"env": in.Env, "typed": in.Field}, nil
 			}},
-		{Name: "env.android.frida.hook", Version: 1, Effects: "long", Tags: []string{"agent"},
+		{Name: "env.android.frida.hook", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Attach/spawn a Frida script (param script = JavaScript). Frida setup is handled for you; output streams to android.frida@1. Returns a collector id.",
 			Input:       inputSchema[fridaHookIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -196,6 +207,7 @@ func (s *set) buildAndroid() []capability {
 					"hint": "signals.unpin {pin} stops the hook"}, nil
 			}},
 	}
+	return append(caps, s.buildAndroidDeviceExtras()...)
 }
 
 type signalsQueryIn struct {
@@ -485,7 +497,7 @@ func (s *set) buildSignals() []capability {
 				}
 				return eventsOut(got, 0, limit, q), nil
 			}},
-		{Name: "signals.pin", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+		{Name: "signals.pin", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Start recording one stream (e.g. net.flows@1, net.pcap, android.binder@1) on an environment you hold, and keep it recording until signals.unpin or the environment is released. Checks the environment can produce it first and fails with the reason if not. Idempotent per env, stream and params.",
 			Input:       inputSchema[pinIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -509,7 +521,7 @@ func (s *set) buildSignals() []capability {
 				out["hint"] = "recording from since; signals.query or signals.capture read it, signals.unpin {pin} stops it"
 				return out, nil
 			}},
-		{Name: "signals.unpin", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+		{Name: "signals.unpin", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Stop a signals.pin. What was recorded stays queryable (signals.query) and capturable (signals.capture) while it is retained.",
 			Input:       inputSchema[unpinIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -541,7 +553,7 @@ func (s *set) buildSignals() []capability {
 					"since": stopped.Since.Format(time.RFC3339), "until": time.Now().Format(time.RFC3339),
 					"hint": "signals.capture {env, streams, from: since, to: until} stores the recording as an artifact"}, nil
 			}},
-		{Name: "signals.capture", Version: 1, Effects: "long", Tags: []string{"agent"},
+		{Name: "signals.capture", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Store an already-recorded time range of signals (before/after windows OK) as an artifact. It saves what running collectors recorded and starts none: start streams with signals.pin before the activity. Notes say when a requested stream was not being recorded.",
 			Input:       inputSchema[captureIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -695,7 +707,7 @@ func (s *set) ownedRules(owner envspec.Owner) (instances, names map[string]bool)
 
 func (s *set) buildRules() []capability {
 	return []capability{
-		{Name: "rules.load", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+		{Name: "rules.load", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Load (or hot-reload) a Starlark signal rule from source text with params.",
 			Input:       inputSchema[ruleLoadIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
@@ -739,7 +751,7 @@ func (s *set) buildRules() []capability {
 				s.recordRule(id, owner)
 				return map[string]any{"rule_instance": id, "code_ref": codeRef}, nil
 			}},
-		{Name: "rules.unload", Version: 1, Effects: "mutating", Tags: []string{"agent"},
+		{Name: "rules.unload", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Stop a rule instance. Idempotent.",
 			Input:       inputSchema[ruleUnloadIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {

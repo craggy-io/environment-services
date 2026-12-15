@@ -154,6 +154,12 @@ func (d *EnvCapDeps) Transfer(id string, to envspec.Owner) (envspec.Handle, erro
 	return h, nil
 }
 
+// TransferEnv is the envcap spelling of Transfer with translated errors.
+func (d *EnvCapDeps) TransferEnv(id string, to envspec.Owner) error {
+	_, err := d.m.core.Transfer(id, to)
+	return xlate(err)
+}
+
 // Reset returns an environment to its post-provision state under a
 // durable reset operation.
 func (d *EnvCapDeps) Reset(ctx context.Context, id string) error {
@@ -264,4 +270,29 @@ func (d *EnvCapDeps) TypeSecret(ctx context.Context, envID, leaseID, field strin
 		return xlate(err)
 	}
 	return xlate(dev.Text(ctx, secret.Reveal()))
+}
+
+// TypeSecretHandle resolves an opaque host-permitted credential handle for
+// envID and types one secret field directly into the Android device's focused
+// input without returning the secret across the capability boundary.
+func (d *EnvCapDeps) TypeSecretHandle(ctx context.Context, envID, handle, field string, once bool) error {
+	dev, err := d.m.Android(envID)
+	if err != nil {
+		return xlate(err)
+	}
+	secret, err := d.m.core.LoginSecretByHandle(ctx, envID, handle, field, once)
+	if err != nil {
+		return xlate(err)
+	}
+	return xlate(dev.Text(ctx, secret.Reveal()))
+}
+
+// InjectCredential delivers an env:NAME or file:/path secret handle into a
+// running environment without returning the secret value across the boundary.
+func (d *EnvCapDeps) InjectCredential(ctx context.Context, envID string, req envspec.CredRequest) error {
+	h, err := d.handle(envID)
+	if err != nil {
+		return xlate(err)
+	}
+	return xlate(d.m.core.InjectCredential(ctx, h, req))
 }

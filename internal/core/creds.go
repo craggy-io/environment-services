@@ -372,6 +372,54 @@ func (m *Manager) LoginSecret(ctx context.Context, envID, leaseID, field string,
 	return value, nil
 }
 
+// InjectCredential leases and delivers one env:NAME or file:/path credential
+// into a running environment under its holder handle without returning any
+// secret value to the caller.
+func (m *Manager) InjectCredential(ctx context.Context, h Handle, req envspec.CredRequest) error {
+	if m.cfg.Credentials == nil {
+		return noCredentials("injecting a credential needs a credentials port")
+	}
+	use, err := deliveryUse(req)
+	if err != nil {
+		return err
+	}
+	if use != envspec.UseInject {
+		return Invalidf("env.inject delivery %q must be env:NAME or file:/path (got use %s)", req.Deliver, use)
+	}
+	e, r, err := m.checkHandle(h)
+	if err != nil {
+		return err
+	}
+	return m.injectCreds(ctx, e, r, []envspec.CredRequest{req})
+}
+
+// LoginSecretByHandle acquires a login lease for handle on envID and redeems
+// one secret field so it can be typed directly into an Android device without
+// returning the secret value to the caller.
+func (m *Manager) LoginSecretByHandle(ctx context.Context, envID, handle, field string, once bool) (redact.Secret, error) {
+	if m.cfg.Credentials == nil {
+		return redact.Secret{}, noCredentials("typing a secret needs a credentials port")
+	}
+	handle = strings.TrimSpace(handle)
+	if handle == "" {
+		return redact.Secret{}, Invalidf("credential handle is required")
+	}
+	holder := credHolder(envID)
+	if err := m.flushCredDrops(ctx); err != nil {
+		return redact.Secret{}, credentialNeedsCall(envID, err)
+	}
+	lease, err := m.cfg.Credentials.Hold(ctx, CredentialRequest{
+		Cred:    handle,
+		Use:     envspec.UseLogin,
+		Holder:  holder,
+		Purpose: "env.android.type-secret " + envID,
+	})
+	if err != nil {
+		return redact.Secret{}, credentialNeedsCall(envID, err)
+	}
+	return m.LoginSecret(ctx, envID, lease.ID, field, once)
+}
+
 // forgetRedactor drops an environment's secrets from the redactor once
 // release, reset-to-pool, or terminal failure has completed.
 func (m *Manager) forgetRedactor(envID string) {

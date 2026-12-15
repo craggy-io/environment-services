@@ -22,10 +22,64 @@ type androidInputIn struct {
 }
 
 type typeSecretIn struct {
-	Env   string `json:"env" jsonschema:"environment id (env_…) from env.provision, env.list or env.status"`
-	Lease string `json:"lease" jsonschema:"credential lease id (lease_…) from core.credentials.lease, held by env:<env>"`
-	Field string `json:"field,omitempty" jsonschema:"secret field to type, as core.credentials.list gives it under delivers: password, totp_code (the one-time code of the moment), api_key. Left out: the password, or the only field the credential delivers"`
-	Once  bool   `json:"once,omitempty" jsonschema:"take one value of a once-only field, such as backup_codes: it is typed and then gone from the credential. Needs field"`
+	Env    string `json:"env" jsonschema:"environment id (env_…) from env.provision, env.list or env.status"`
+	Lease  string `json:"lease,omitempty" jsonschema:"credential lease id (lease_…) held by env:<env> (mutually exclusive with handle)"`
+	Handle string `json:"handle,omitempty" jsonschema:"opaque host-permitted credential handle from blueprint policy.credential_handles (mutually exclusive with lease)"`
+	Field  string `json:"field,omitempty" jsonschema:"secret field to type (e.g. password, totp_code, api_key); omit to use password or the sole field"`
+	Once   bool   `json:"once,omitempty" jsonschema:"take one value of a once-only field, such as backup_codes: it is typed and then gone from the credential. Needs field"`
+}
+
+type injectIn struct {
+	Env     string `json:"env" jsonschema:"environment id (env_…) from env.provision, env.list or env.status"`
+	Handle  string `json:"handle" jsonschema:"opaque host-permitted credential handle from blueprint policy.credential_handles"`
+	Deliver string `json:"deliver" jsonschema:"injection target: env:NAME (environment variable) or file:/path (0400 file inside the environment)"`
+	Field   string `json:"field,omitempty" jsonschema:"optional secret field name when the credential carries multiple fields"`
+}
+
+type resetIn struct{}
+
+type lendIn struct {
+	To    string `json:"to" jsonschema:"the target lab/session the environments are lent to"`
+	Back  bool   `json:"back,omitempty" jsonschema:"take back what was lent to that lab/session"`
+	Share bool   `json:"share,omitempty" jsonschema:"lend at most one available environment per profile so a multi-device lab can serve concurrent trials"`
+}
+
+type androidShellIn struct {
+	Env  string `json:"env" jsonschema:"environment id (env_…) of an Android environment"`
+	Cmd  string `json:"cmd" jsonschema:"command line run by the device's own shell"`
+	Root bool   `json:"root,omitempty" jsonschema:"run as root (adbd as root or su); fails on an image without root"`
+}
+
+type androidPackageIn struct {
+	Env     string `json:"env" jsonschema:"environment id (env_…) of an Android environment"`
+	Package string `json:"package" jsonschema:"Android package name"`
+}
+
+type androidInstallBytesIn struct {
+	Env     string `json:"env" jsonschema:"environment id (env_…) of an Android environment"`
+	APK     string `json:"apk_base64" jsonschema:"the APK encoded as base64 (at most 40 MiB); for larger APKs use env.android.install with an artifact"`
+	Replace bool   `json:"replace,omitempty" jsonschema:"reinstall over an existing install, keeping its data"`
+}
+
+type androidSequenceStepIn struct {
+	Operation string `json:"operation" jsonschema:"install or uninstall"`
+	Package   string `json:"package"`
+	APK       string `json:"apk_base64,omitempty" jsonschema:"install: the APK as base64 (or give artifact)"`
+	Artifact  string `json:"artifact,omitempty" jsonschema:"install: the APK as an artifact id"`
+	Replace   bool   `json:"replace,omitempty"`
+}
+
+type androidSequenceActionIn struct {
+	Package        string          `json:"package" jsonschema:"installed package performing the action as its own uid"`
+	Activity       string          `json:"activity" jsonschema:"package-relative activity taking the command, e.g. .ActionActivity"`
+	Command        json.RawMessage `json:"command" jsonschema:"JSON command passed to the activity"`
+	TimeoutSeconds int             `json:"timeout_seconds,omitempty" jsonschema:"wait timeout in seconds (0 uses library default)"`
+}
+
+type androidSequenceIn struct {
+	Env    string                  `json:"env" jsonschema:"environment id (env_…) of an Android environment"`
+	Steps  []androidSequenceStepIn `json:"steps" jsonschema:"package mutations applied in order"`
+	Action androidSequenceActionIn `json:"action"`
 }
 
 type fridaHookIn struct {

@@ -26,6 +26,9 @@ type Deps struct {
 	// Owner maps trusted invocation context to env ownership.
 	// Capability arguments never set it.
 	Owner func(ctx context.Context) (envspec.Owner, error)
+	// StateDir optionally persists env.lend loan records (loans.json)
+	// across process restarts. When empty, loans are tracked in memory.
+	StateDir string
 }
 
 // capability is one definition in the package's internal shape;
@@ -35,6 +38,8 @@ type capability struct {
 	Version     int
 	Description string // says when to choose it (agents read this)
 	Effects     string // "readonly", "mutating", "long"
+	Idempotent  bool   // adds registry.Idempotent (readonly already sets it)
+	OpenWorld   bool   // adds registry.OpenWorld for external/live-env ops
 	Tags        []string
 	Input       *jsonschema.Schema
 	Output      *jsonschema.Schema
@@ -60,6 +65,9 @@ type set struct {
 	mu         sync.Mutex
 	ruleOwners map[string]envspec.Owner
 	ruleNames  map[string]string // instance -> rule name
+
+	loansMu sync.Mutex
+	loans   []envLoan
 }
 
 // Capabilities returns the full capability set as registry
@@ -107,6 +115,12 @@ func (s *set) toRegistry(c capability) registry.Capability {
 		rc.Effects = registry.ReadOnly | registry.Idempotent
 	case "long":
 		rc.Long = true
+	}
+	if c.Idempotent {
+		rc.Effects |= registry.Idempotent
+	}
+	if c.OpenWorld {
+		rc.Effects |= registry.OpenWorld
 	}
 	if rc.Input == nil {
 		rc.Input = registry.EmptyObjectSchema()

@@ -30,6 +30,8 @@ type Manager interface {
 	ListEnvs(f ListFilter) []envspec.Info
 	RenewLease(id string) error
 	Borrow(ctx context.Context, id, job string) (func(), error)
+	TransferEnv(id string, to envspec.Owner) error
+	RedactString(s string) string
 	Profiles() []envspec.Profile
 	Profile(name string) (envspec.Profile, bool)
 	ProfileStatus(name string) envspec.ProfileStatus
@@ -44,10 +46,13 @@ type Manager interface {
 	HostSnapshot() envspec.HostSnapshot
 	PoolCapacities() []envspec.PoolCapacity
 
-	// Android devices & secret typing. The secret value behind
-	// TypeSecret never crosses this interface.
+	// Android devices & secret injection/typing. Secret values behind
+	// TypeSecret, TypeSecretHandle, and InjectCredential never cross
+	// this interface.
 	Android(id string) (AndroidDevice, error)
 	TypeSecret(ctx context.Context, envID, leaseID, field string, once bool) error
+	TypeSecretHandle(ctx context.Context, envID, handle, field string, once bool) error
+	InjectCredential(ctx context.Context, envID string, req envspec.CredRequest) error
 
 	// Signals.
 	Streams(envID string) []StreamInfo
@@ -117,12 +122,21 @@ type ExecResult struct {
 
 // AndroidDevice is the device surface the android capabilities use.
 type AndroidDevice interface {
+	Serial() string
+	Shell(ctx context.Context, cmd string) (output string, exit int, err error)
+	RootShell(ctx context.Context, cmd string) (output string, exit int, err error)
 	Install(ctx context.Context, apk io.Reader, replace bool) error
+	Uninstall(ctx context.Context, pkg string) error
+	StartApp(ctx context.Context, pkg string) error
+	ForceStop(ctx context.Context, pkg string) error
 	Screenshot(ctx context.Context) ([]byte, error)
 	Tap(ctx context.Context, x, y int) error
 	Swipe(ctx context.Context, x1, y1, x2, y2, durationMS int) error
 	KeyEvent(ctx context.Context, code int) error
 	Text(ctx context.Context, text string) error
+	PackageSnapshot(ctx context.Context, pkg string) (envspec.PackageSnapshot, error)
+	ApplyPackageSequenceAndAction(ctx context.Context, steps []envspec.PackageMutation, action envspec.PackageAction) (envspec.PackageSequenceActionReceipt, error)
+	BackupToLocalTransport(ctx context.Context, pkg string) (envspec.BackupReceipt, error)
 }
 
 // StreamInfo is one stream's discoverability view. Available/WhyNot
