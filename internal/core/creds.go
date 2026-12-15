@@ -390,7 +390,10 @@ func (m *Manager) InjectCredential(ctx context.Context, h Handle, req envspec.Cr
 	if err != nil {
 		return err
 	}
-	return m.injectCreds(ctx, e, r, []envspec.CredRequest{req})
+	if err := m.injectCreds(ctx, e, r, []envspec.CredRequest{req}); err != nil {
+		return err
+	}
+	return m.store.AppendSpecCred(e.ID, req)
 }
 
 // LoginSecretByHandle acquires a login lease for handle on envID and redeems

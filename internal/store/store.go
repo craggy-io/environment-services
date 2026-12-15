@@ -363,6 +363,38 @@ func (s *Store) GetEnv(id string) (Env, error) {
 	return e, err
 }
 
+// AppendSpecCred records a dynamically injected CredRequest descriptor (handle
+// name, field, and delivery target — never any secret value) on the persisted
+// env spec so credential env vars and redaction rehydrate across manager restarts.
+func (s *Store) AppendSpecCred(id string, req envspec.CredRequest) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return s.fail(err)
+	}
+	defer tx.Rollback()
+	e, err := scanEnv(tx.QueryRow(`SELECT `+envCols+` FROM envs WHERE id=?`, id))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: env %s", ErrNotFound, id)
+		}
+		return s.fail(err)
+	}
+	for _, existing := range e.Spec.Creds {
+		if existing.Cred == req.Cred && existing.Kind == req.Kind && existing.Field == req.Field && existing.Deliver == req.Deliver {
+			return nil
+		}
+	}
+	e.Spec.Creds = append(e.Spec.Creds, req)
+	specJSON, err := json.Marshal(e.Spec)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE envs SET spec=? WHERE id=?`, specJSON, id); err != nil {
+		return s.fail(err)
+	}
+	return tx.Commit()
+}
+
 // ListEnvs reads all env rows, oldest first.
 func (s *Store) ListEnvs() ([]Env, error) {
 	return s.queryEnvs(`SELECT ` + envCols + ` FROM envs ORDER BY created ASC, id ASC`)

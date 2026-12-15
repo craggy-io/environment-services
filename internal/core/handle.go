@@ -204,6 +204,14 @@ func (m *Manager) execProcess(ctx context.Context, e store.Env, r *runtimeEnv, c
 		return nil, "", fmt.Errorf("%w: exec on %s", adapter.ErrUnsupported, e.Kind)
 	}
 	r.mu.Lock()
+	waiting := r.credsWaiting
+	r.mu.Unlock()
+	if waiting && m.cfg.Credentials != nil {
+		if rerr := m.rehydrateCreds(ctx, r); rerr != nil && !errors.Is(rerr, ErrNoCall) {
+			return nil, "", rerr
+		}
+	}
+	r.mu.Lock()
 	if len(r.credEnv) > 0 {
 		env := make(map[string]string, len(r.credEnv)+len(cmd.Env))
 		for k, v := range r.credEnv {
