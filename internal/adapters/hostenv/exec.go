@@ -179,6 +179,59 @@ func executableExts(name string) []string {
 	return append(exts, "")
 }
 
+// processOutput owns the read end until the consumer finishes draining it.
+// adapter.Process exposes readers, so the consumer has no Close obligation.
+type processOutput struct{ file *os.File }
+
+func (s *processOutput) Read(buf []byte) (int, error) {
+	if s.file == nil {
+		return 0, io.EOF
+	}
+	n, err := s.file.Read(buf)
+	if err != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	return n, err
+}
+
+// startCommand gives the child its own pipe writers. The core can call Wait
+// while draining output. Cmd.StdoutPipe and StderrPipe would let Wait close
+// the readers before the last bytes (or even the first bytes) were read.
+func startCommand(cmd *osexec.Cmd, input io.Reader) (io.Reader, io.Reader, io.WriteCloser, error) {
+	stdout, outWriter, err := os.Pipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer outWriter.Close()
+	stderr, errWriter, err := os.Pipe()
+	if err != nil {
+		_ = stdout.Close()
+		return nil, nil, nil, err
+	}
+	defer errWriter.Close()
+	cmd.Stdout, cmd.Stderr = outWriter, errWriter
+	var stdin io.WriteCloser
+	if input != nil {
+		stdin, err = cmd.StdinPipe()
+	}
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		return nil, nil, nil, err
+	}
+	if stdin != nil {
+		go func() {
+			_, _ = io.Copy(stdin, input)
+			_ = stdin.Close()
+		}()
+	}
+	return &processOutput{stdout}, &processOutput{stderr}, stdin, nil
+}
+
 // Exec runs any command as the manager's user, in the job and
 // workspace. ExecCmd.User is ignored (host processes run as us).
 func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.ExecCmd) (*adapter.Process, error) {
@@ -216,30 +269,8 @@ func (i *Instance) Exec(ctx context.Context, op adapter.OpContext, c adapter.Exe
 	}
 	cmd.Dir = workdir
 	cmd.SysProcAttr = sysProcAttr()
-	stdout, err := cmd.StdoutPipe()
+	stdout, stderr, stdin, err := startCommand(cmd, c.Stdin)
 	if err != nil {
-		stop()
-		return nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		stop()
-		return nil, err
-	}
-	var stdin io.WriteCloser
-	if c.Stdin != nil {
-		w, err := cmd.StdinPipe()
-		if err != nil {
-			stop()
-			return nil, err
-		}
-		stdin = w
-		go func() {
-			_, _ = io.Copy(w, c.Stdin)
-			_ = w.Close()
-		}()
-	}
-	if err := cmd.Start(); err != nil {
 		stop()
 		return nil, err
 	}

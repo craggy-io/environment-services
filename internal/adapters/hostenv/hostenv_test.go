@@ -348,6 +348,79 @@ func waitGone(t *testing.T, pid int) {
 	t.Fatalf("pid %d still alive after dispose", pid)
 }
 
+func newExecHost(t *testing.T) (*hostenv.Instance, adapter.OpContext) {
+	t.Helper()
+	root := t.TempDir()
+	ad := hostenv.Default(filepath.Join(root, "state"), filepath.Join(root, "work"))
+	op := adapter.OpContext{EnvID: envspec.NewID("env_"), Generation: 1}
+	inst, err := ad.Create(t.Context(), op, hostSpec(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := inst.Dispose(context.Background(), op, adapter.Destroy); err != nil {
+			t.Error(err)
+		}
+	})
+	return inst.(*hostenv.Instance), op
+}
+
+func TestHostExecWaitPreservesUnreadOutput(t *testing.T) {
+	inst, op := newExecHost(t)
+	argv := []string{"sh", "-c", "echo out-marker; echo err-marker >&2; exit 7"}
+	if runtime.GOOS == "windows" {
+		argv = []string{"cmd", "/d", "/c", "echo out-marker & echo err-marker 1>&2 & exit /b 7"}
+	}
+	p, err := inst.Exec(t.Context(), op, adapter.ExecCmd{Argv: argv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A fast child can exit before either of the core's stream readers runs.
+	// Both messages fit in their pipes, so force that ordering deterministically.
+	if code, err := p.Wait(); code != 7 || err != nil {
+		t.Fatalf("Wait = (%d, %v), want (7, nil)", code, err)
+	}
+	for want, stream := range map[string]io.Reader{"out-marker": p.Stdout, "err-marker": p.Stderr} {
+		b, err := io.ReadAll(stream)
+		if err != nil || strings.TrimSpace(string(b)) != want {
+			t.Errorf("read after Wait = %q, %v, want %q", b, err, want)
+		}
+		if n, err := stream.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+			t.Errorf("read after EOF = (%d, %v), want (0, EOF)", n, err)
+		}
+	}
+}
+
+func TestHostExecDrainsLargeOutputDuringWait(t *testing.T) {
+	inst, op := newExecHost(t)
+	payload := strings.Repeat("0123456789abcdef", 32<<10) + "end"
+	if err := os.WriteFile(filepath.Join(inst.LocalWorkspace(), "payload.txt"), []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"sh", "-c", "cat payload.txt && cat payload.txt >&2"}
+	if runtime.GOOS == "windows" {
+		argv = []string{"cmd", "/d", "/c", "type payload.txt && type payload.txt 1>&2"}
+	}
+	p, err := inst.Exec(t.Context(), op, adapter.ExecCmd{Argv: argv, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var readers sync.WaitGroup
+	for name, stream := range map[string]io.Reader{"stdout": p.Stdout, "stderr": p.Stderr} {
+		readers.Go(func() {
+			b, err := io.ReadAll(stream)
+			if err != nil || string(b) != payload {
+				t.Errorf("%s: read %d bytes, %v, want the full %d bytes", name, len(b), err, len(payload))
+			}
+		})
+	}
+	code, err := p.Wait()
+	readers.Wait()
+	if code != 0 || err != nil {
+		t.Fatalf("Wait = (%d, %v), want (0, nil)", code, err)
+	}
+}
+
 func TestHostExecDirValidationEnvIsolationAndConcurrentProcs(t *testing.T) {
 	root := t.TempDir()
 	ad := hostenv.Default(filepath.Join(root, "state"), filepath.Join(root, "work"))

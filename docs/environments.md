@@ -149,6 +149,11 @@ err = h.Pull(ctx, "/work", sink)
 err = h.Release(ctx) // or mgr.Release(ctx, h.ID())
 ```
 
+For host commands, `Exec` drains stdout and stderr concurrently and returns
+the last 64 KiB of each, including output buffered when the process exits.
+Check both the exit code and the error. A command can exit with a nonzero
+code and still produce valid output on either stream.
+
 Provisioning is durable: the environment row, operation and lease are
 persisted before any runtime action, so a crash mid-provision resumes instead
 of leaking. The handle is issued last, after admission, identity
