@@ -4,9 +4,9 @@ go 1.27.0
 
 require (
 	github.com/containerd/errdefs v1.0.0
-	github.com/craggy-io/capability-services v0.3.2-0.20261214104306-8e119a38ff2e
-	github.com/craggy-io/foundation-kit v0.0.0-20261116105501-654f585a41ed
-	github.com/craggy-io/foundation-kit/adapters/sqlite v0.0.0-20261107163733-af7e17b71fd2
+	github.com/craggy-io/capability-services v0.3.2-0.20261217105114-b0aebf80af02
+	github.com/craggy-io/foundation-kit v0.0.0-20261213123715-71b509b54898
+	github.com/craggy-io/foundation-kit/adapters/sqlite v0.0.0-20261213123715-71b509b54898
 	github.com/craggy-io/script-services v0.1.1-0.20261214104046-70a605e4b8ec
 	github.com/google/jsonschema-go v0.4.3
 	github.com/gopacket/gopacket v1.7.4
