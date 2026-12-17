@@ -547,6 +547,64 @@ func TestRequiredCollectorBarrier(t *testing.T) {
 	eventually(t, "failed provision cleaned up", func() bool { return world.Count() == before })
 }
 
+func TestRequiredCollectorBarrierExcludesLifecycleBookkeeping(t *testing.T) {
+	for _, stage := range []string{"collector.started", "collector.failed"} {
+		t.Run(stage, func(t *testing.T) {
+			created := envtestfake.NewCreated(envtestfake.NewWorld(), envspec.Container)
+			created.TickStream, created.TickFail = "test.tick@1", true
+			cfg := testConfig(t.TempDir(), created)
+			cfg.Signals = signalcore.NewHub()
+			m := openMgr(t, cfg)
+
+			// Hold the activity row at Running either just before Run starts
+			// or just after it failed. Neither interval is live collector time.
+			blocked := make(chan string, 1)
+			resume := make(chan struct{})
+			var once sync.Once
+			unwatch := cfg.Signals.WatchLifecycle(func(l signalcore.Lifecycle) {
+				if l.Kind == stage {
+					once.Do(func() {
+						blocked <- l.Source
+						<-resume
+					})
+				}
+			})
+			defer unwatch()
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := m.Provision(ctx, ownerA, envspec.Spec{Profile: "fake",
+					Signals: []envspec.SignalRequest{{Stream: created.TickStream, Required: true}}})
+				done <- err
+			}()
+			select {
+			case id := <-blocked:
+				e, err := m.store.GetEnv(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitCtx, stop := context.WithTimeout(t.Context(), 3*ackStability)
+				defer stop()
+				if err := m.acts.waitRequired(waitCtx, id, e.Generation); !errors.Is(err, envspec.ErrNotReady) {
+					t.Errorf("required barrier during %s = %v, want not ready", stage, err)
+				}
+			case err := <-done:
+				t.Fatalf("provision returned before %s: %v", stage, err)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("never reached %s", stage)
+			}
+			cancel()
+			release()
+			if err := <-done; err == nil {
+				t.Errorf("provision accepted a collector blocked at %s", stage)
+			}
+		})
+	}
+}
+
 // MutationPolicy gate: repair denied → activity held, no repair runs.
 type holdPolicy struct{ allow atomic.Bool }
 

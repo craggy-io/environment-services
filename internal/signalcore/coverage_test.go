@@ -42,7 +42,7 @@ func runFor(t *testing.T, hub *signalcore.Hub, col signalcore.Collector, source 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := hub.Run(ctx, col, source, params)
+		_, err := hub.Run(ctx, col, source, params, nil)
 		done <- err
 	}()
 	// Wait until this run is visible so clock moves count as covered time.
@@ -95,7 +95,7 @@ func TestCoverageAndFailures(t *testing.T) {
 
 	// A collector that dies records its failure on state and coverage.
 	from := clk.now()
-	if _, err := hub.Run(context.Background(), &dyingCollector{}, "env_a", nil); err == nil {
+	if _, err := hub.Run(context.Background(), &dyingCollector{}, "env_a", nil, nil); err == nil {
 		t.Fatal("dying run must return its error")
 	}
 	if st := hub.State("test.dying@1", "env_a"); st.Running || st.LastFailure != "trace_pipe closed" {

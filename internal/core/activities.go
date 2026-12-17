@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
@@ -26,9 +27,10 @@ type actKey struct {
 }
 
 type actRunner struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	held   bool // last mutation-gate state, to emit held once
+	cancel      context.CancelFunc
+	done        chan struct{}
+	held        bool        // last mutation-gate state, to emit held once
+	inCollector atomic.Bool // true only inside this attempt's Collector.Run
 }
 
 type activityEngine struct {
@@ -163,7 +165,7 @@ func (a *activityEngine) start(e store.Env, r *runtimeEnv, act store.Activity) {
 func (a *activityEngine) run(ctx context.Context, e store.Env, r *runtimeEnv, act store.Activity, runner *actRunner) {
 	switch act.Kind {
 	case store.ActivityCollector:
-		a.runCollector(ctx, e, r, act)
+		a.runCollector(ctx, e, r, act, runner)
 	case store.ActivityProbe, store.ActivityComponent:
 		if act.Name == "presence" {
 			a.runPresence(ctx, e, r, act)
@@ -212,7 +214,7 @@ func (a *activityEngine) markRunning(act store.Activity) {
 	_ = a.m.store.UpdateActivityState(act)
 }
 
-func (a *activityEngine) runCollector(ctx context.Context, e store.Env, r *runtimeEnv, act store.Activity) {
+func (a *activityEngine) runCollector(ctx context.Context, e store.Env, r *runtimeEnv, act store.Activity, runner *actRunner) {
 	m := a.m
 	var cp collectorParams
 	_ = json.Unmarshal([]byte(act.Params), &cp)
@@ -235,7 +237,7 @@ func (a *activityEngine) runCollector(ctx context.Context, e store.Env, r *runti
 		return
 	}
 	// Register with the hub (idempotent) so Coverage/stream registries
-	// know it, then run once. Running is the readiness ack.
+	// know it, then run once. The barrier also checks the live attempt.
 	m.cfg.Signals.Register(col)
 	params := cp.Raw
 	if len(params) == 0 && len(cp.Params) > 0 {
@@ -244,7 +246,7 @@ func (a *activityEngine) runCollector(ctx context.Context, e store.Env, r *runti
 	a.markRunning(act)
 	_ = m.store.SetCondition(e.ID, e.Generation, envspec.Condition{
 		Name: condName, Status: envspec.ConditionTrue, Reason: "running", ObservedAt: m.now()})
-	_, err = m.cfg.Signals.Run(ctx, col, e.ID, params)
+	_, err = m.cfg.Signals.Run(ctx, col, e.ID, params, &runner.inCollector)
 	if ctx.Err() == nil {
 		if err == nil {
 			err = fmt.Errorf("collector %s exited unexpectedly", col.Name())
@@ -503,8 +505,8 @@ const ackStability = 100 * time.Millisecond
 func (a *activityEngine) waitRequired(ctx context.Context, envID string, gen int64) error {
 	m := a.m
 	type candidate struct {
-		attempts int
-		since    time.Time
+		runner *actRunner
+		since  time.Time
 	}
 	seen := map[string]candidate{}
 	for {
@@ -521,9 +523,19 @@ func (a *activityEngine) waitRequired(ctx context.Context, envID string, gen int
 			case store.ActivityCollector:
 				switch act.State {
 				case store.ActivityRunning:
+					// A persisted Running row can outlive its attempt or precede
+					// the actual call. Only the same live runner earns stability.
+					a.mu.Lock()
+					runner := a.runners[actKey{envID, gen, act.Name}]
+					a.mu.Unlock()
+					if runner == nil || !runner.inCollector.Load() {
+						delete(seen, act.Name)
+						pending++
+						continue
+					}
 					c, ok := seen[act.Name]
-					if !ok || c.attempts != act.Attempts {
-						seen[act.Name] = candidate{attempts: act.Attempts, since: m.now()}
+					if !ok || c.runner != runner {
+						seen[act.Name] = candidate{runner: runner, since: m.now()}
 						pending++
 					} else if m.now().Sub(c.since) < ackStability {
 						pending++

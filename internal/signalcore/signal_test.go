@@ -86,12 +86,16 @@ func TestHubRunFilterQuality(t *testing.T) {
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	var instance string
+	var inRun atomic.Bool
 	go func() {
 		var err error
-		instance, err = hub.Run(runCtx, col, "env_a", nil)
+		instance, err = hub.Run(runCtx, col, "env_a", nil, &inRun)
 		done <- err
 	}()
 	got := drainN(t, s1, 5, 3*time.Second)
+	if !inRun.Load() {
+		t.Fatal("active collector should be in Run")
+	}
 	if got[0].Seq == 0 || got[0].Source != "env_a" || got[0].Collector == "" {
 		t.Fatalf("envelope = %+v", got[0])
 	}
@@ -117,6 +121,9 @@ func TestHubRunFilterQuality(t *testing.T) {
 	stop()
 	if err := <-done; err != nil {
 		t.Fatalf("run err = %v", err)
+	}
+	if inRun.Load() {
+		t.Fatal("stopped collector still in Run")
 	}
 	if instance == "" || instance != got[0].Collector {
 		t.Fatalf("instance = %q, events stamped %q", instance, got[0].Collector)

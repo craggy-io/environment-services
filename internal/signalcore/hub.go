@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/craggy-io/environment-services/envspec"
@@ -194,8 +195,10 @@ func paramsDigest(p json.RawMessage) string { return ParamsDigest(p) }
 // failure, and reports lifecycle facts. Overlapping runs of the same
 // collector for the same source and params are possible if the caller
 // asks twice; preventing that is the caller's (activity) concern. The
-// returned instance ID names this run in events, spans and State.
-func (h *Hub) Run(ctx context.Context, c Collector, source string, params json.RawMessage) (string, error) {
+// returned instance ID names this run in events, spans and State. If supplied,
+// inRun belongs to this attempt alone and brackets the collector call. Slow
+// lifecycle observers on either side must never count as time in the collector.
+func (h *Hub) Run(ctx context.Context, c Collector, source string, params json.RawMessage, inRun *atomic.Bool) (string, error) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -212,7 +215,13 @@ func (h *Hub) Run(ctx context.Context, c Collector, source string, params json.R
 	h.notifyLocked("collector.started", rc, nil, nil)
 	h.mu.Unlock()
 
+	if inRun != nil {
+		inRun.Store(true)
+	}
 	err := c.Run(ctx, params, &collectorEmitter{hub: h, rc: rc})
+	if inRun != nil {
+		inRun.Store(false)
+	}
 
 	h.mu.Lock()
 	delete(h.active, rc.id)

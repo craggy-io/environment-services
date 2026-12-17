@@ -31,8 +31,11 @@ durable, lossless `Manager.Events*` log.
 Nothing runs a collector implicitly. A **pin** is the durable statement
 "run this collector" and is owned by the lifecycle core as an activity:
 
-- `Spec.Signals` pins collectors from provision; `Required` pins block
-  readiness until the collector acknowledges it is running.
+- `Spec.Signals` pins collectors from provision. For a `Required` pin, the
+  manager must observe the same collector attempt running continuously
+  for 100 ms. Startup callbacks, failure reporting and time between retries
+  contribute nothing to that interval. A quiet stream can be ready before
+  it emits its first event.
 - `Observation.Pin(stream, source, params)` starts one at runtime and
   returns an idempotent unpin func; it fails synchronously when no collector
   provides the stream, the source is not running, or the collector cannot
