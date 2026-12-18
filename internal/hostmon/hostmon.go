@@ -46,8 +46,6 @@ type Monitor struct {
 	dockerMemMB int64
 	dockerCPUs  int
 
-	sampleMu       sync.Mutex
-	procs          map[int32]*process.Process
 	capFreeReserve bool // cap default OS free-RAM headroom to 2 GiB on large hosts
 }
 
@@ -70,7 +68,7 @@ func New(cfg Config) *Monitor {
 	if cfg.PressureFor == 0 {
 		cfg.PressureFor = 10 * time.Second
 	}
-	return &Monitor{cfg: cfg, procs: map[int32]*process.Process{}, capFreeReserve: capFree}
+	return &Monitor{cfg: cfg, capFreeReserve: capFree}
 }
 
 // Start samples until ctx ends. The first sample is taken synchronously.
@@ -230,8 +228,41 @@ func logicalCPUCount() int {
 	return cachedCPUs
 }
 
+// sampleSystem reads the host. The CPU, memory and emulator figures are one
+// process-wide reading that every Monitor shares while it is fresh: a host
+// that runs a Monitor per lab would otherwise scan every process on the
+// machine once a second per lab, and cpu.Percent(0) measures from whichever
+// call came last, so concurrent monitors each saw a sliver of time.
 func (m *Monitor) sampleSystem(paths []string) envspec.HostSnapshot {
-	snap := envspec.HostSnapshot{Time: time.Now(), DiskFreeMB: map[string]int64{}}
+	snap := readHost(m.cfg.Interval / 2)
+	snap.DiskFreeMB = map[string]int64{}
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if u, err := disk.Usage(p); err == nil {
+			snap.DiskFreeMB[p] = int64(u.Free >> 20)
+		}
+	}
+	return snap
+}
+
+var host struct {
+	mu      sync.Mutex
+	reading envspec.HostSnapshot // without DiskFreeMB
+	procs   map[int32]*process.Process
+}
+
+// readHost returns the shared reading, taking a new one when the last is
+// older than maxAge. The result's Emulators slice is the caller's own.
+func readHost(maxAge time.Duration) envspec.HostSnapshot {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if r := host.reading; !r.Time.IsZero() && time.Since(r.Time) < maxAge {
+		r.Emulators = append([]envspec.ProcLoad(nil), r.Emulators...)
+		return r
+	}
+	snap := envspec.HostSnapshot{Time: time.Now()}
 	snap.CPUs = logicalCPUCount()
 	if pcts, err := cpu.Percent(0, false); err == nil && len(pcts) > 0 {
 		snap.CPUPercent = pcts[0]
@@ -241,18 +272,9 @@ func (m *Monitor) sampleSystem(paths []string) envspec.HostSnapshot {
 		snap.MemFreeMB = int64(vm.Available >> 20)
 		snap.MemUsedPct = vm.UsedPercent
 	}
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		if u, err := disk.Usage(p); err == nil {
-			snap.DiskFreeMB[p] = int64(u.Free >> 20)
-		}
-	}
 	if procs, err := process.Processes(); err == nil {
-		m.sampleMu.Lock()
-		if m.procs == nil {
-			m.procs = map[int32]*process.Process{}
+		if host.procs == nil {
+			host.procs = map[int32]*process.Process{}
 		}
 		seen := make(map[int32]struct{})
 		for _, p := range procs {
@@ -261,14 +283,14 @@ func (m *Monitor) sampleSystem(paths []string) envspec.HostSnapshot {
 				continue
 			}
 			cached := p
-			if prev, ok := m.procs[p.Pid]; ok {
+			if prev, ok := host.procs[p.Pid]; ok {
 				ctPrev, e1 := prev.CreateTime()
 				ctCur, e2 := p.CreateTime()
 				if e1 == nil && e2 == nil && ctPrev == ctCur {
 					cached = prev
 				}
 			}
-			m.procs[p.Pid] = cached
+			host.procs[p.Pid] = cached
 			seen[p.Pid] = struct{}{}
 			load := envspec.ProcLoad{PID: cached.Pid, Name: name}
 			if pct, err := cached.CPUPercent(); err == nil {
@@ -279,13 +301,14 @@ func (m *Monitor) sampleSystem(paths []string) envspec.HostSnapshot {
 			}
 			snap.Emulators = append(snap.Emulators, load)
 		}
-		for pid := range m.procs {
+		for pid := range host.procs {
 			if _, ok := seen[pid]; !ok {
-				delete(m.procs, pid)
+				delete(host.procs, pid)
 			}
 		}
-		m.sampleMu.Unlock()
 	}
+	host.reading = snap
+	snap.Emulators = append([]envspec.ProcLoad(nil), snap.Emulators...)
 	return snap
 }
 
