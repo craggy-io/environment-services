@@ -20,7 +20,7 @@ import (
 // and this list together.
 func TestManagerMethodSet(t *testing.T) {
 	want := []string{
-		"AcquireService", "Android", "BuildDigest", "Close", "Drivers",
+		"AcquireService", "Android", "BuildDigest", "Close", "Destroy", "Drivers",
 		"EnsureProfileBackend", "Events", "EventsSince", "Get",
 		"HostSnapshot", "List", "ManagerID", "Observation", "Profile",
 		"ProfileStatus", "Profiles", "Provision", "RecentEvents",

@@ -162,6 +162,11 @@ equally durable — it completes only after the runtime resource is verified
 gone (or disconnected, for attached devices); failures stay pending and
 retry across restarts.
 
+Release of an environment whose profile reuses (the Android emulator
+profiles) resets it and keeps it idle in the warm pool, and Release of one
+already idle there pools it again. `mgr.Destroy(ctx, id)` ends an environment
+without pooling it: it is how an operator ends an idle one.
+
 Holders keep a lease alive only by calling `RenewLease(handle)`; using a
 handle never renews it implicitly. Long-running holders must run their own
 renewal ticker.

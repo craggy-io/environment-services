@@ -48,6 +48,17 @@ func (m *Manager) Release(ctx context.Context, id string) error {
 	return m.driveRelease(ctx, id, op, false)
 }
 
+// Destroy is Release for a person who wants the resource gone: it is
+// destroyed (or disconnected, when attached) and never kept warm. Release
+// of an idle warm environment resets it and pools it again; Destroy is how
+// an operator ends one. Idempotent.
+func (m *Manager) Destroy(ctx context.Context, id string) error {
+	if err := m.requireHealthy(); err != nil {
+		return err
+	}
+	return m.releaseForce(ctx, id)
+}
+
 // releaseForce is Release without warm-reset (drain, pressure reap):
 // the resource is destroyed/disconnected, never pooled.
 func (m *Manager) releaseForce(ctx context.Context, id string) error {

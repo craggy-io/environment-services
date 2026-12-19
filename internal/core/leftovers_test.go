@@ -130,3 +130,43 @@ func TestReopenKeepsEnvironmentsWithoutEndLeftovers(t *testing.T) {
 		t.Fatalf("resources after reopen = %d, want 2", world.Count())
 	}
 }
+
+// Destroy ends an environment for good. Release of a reusable profile's
+// environment keeps it warm, and Release of the warm one pools it again, so
+// without Destroy an operator could not end an idle emulator.
+func TestDestroyEndsHeldAndWarmEnvironments(t *testing.T) {
+	world := envtestfake.NewWorld()
+	m := openMgr(t, testConfig(t.TempDir(), envtestfake.NewCreated(world, envspec.Container)))
+	ctx := context.Background()
+
+	warm := warmOne(t, m)
+	if err := m.Release(ctx, warm); err != nil {
+		t.Fatal(err)
+	}
+	if world.Count() != 1 {
+		t.Fatalf("resources after releasing the warm env = %d, want it still pooled", world.Count())
+	}
+	if err := m.Destroy(ctx, warm); err != nil {
+		t.Fatal(err)
+	}
+	if n := world.Count(); n != 0 {
+		t.Fatalf("resources after destroying the warm env = %d, want 0", n)
+	}
+
+	held, err := m.Provision(ctx, ownerA, envspec.Spec{Profile: "fake-reuse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Destroy(ctx, held.EnvID); err != nil {
+		t.Fatal(err)
+	}
+	if n := world.Count(); n != 0 {
+		t.Fatalf("resources after destroying the held env = %d, want 0 (not pooled)", n)
+	}
+	if got := m.List(Filter{Live: true}); len(got) != 0 {
+		t.Fatalf("live after destroy = %+v", got)
+	}
+	if err := m.Destroy(ctx, held.EnvID); err != nil {
+		t.Fatalf("second destroy: %v", err)
+	}
+}

@@ -65,6 +65,14 @@ func (m *Manager) Release(ctx context.Context, id string) error {
 	return m.core.Release(ctx, id)
 }
 
+// Destroy ends an environment by ID without keeping it warm: Release of a
+// reusable profile's environment resets it into the warm pool, and Release
+// of one already idle there pools it again. Destroy is the operator's way
+// to end either. Idempotent.
+func (m *Manager) Destroy(ctx context.Context, id string) error {
+	return m.core.Destroy(ctx, id)
+}
+
 // List returns environment infos matching f.
 func (m *Manager) List(f Filter) []envspec.Info {
 	return m.core.List(core.Filter{Owner: f.Owner, Session: f.Session, Kind: f.Kind, State: f.State, Live: f.Live, Warm: f.Warm})
