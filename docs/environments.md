@@ -214,6 +214,40 @@ loopback-only). A physical device or another bridge needs an explicit
 release, expiry, warm reset and destroy close it, as do `Close` and
 cancelling the start `ctx`; `Receipt` stays readable afterwards.
 
+### Emulator network
+
+An emulator's network follows the environment's `Network`:
+
+| `Network` | Emulator |
+| --- | --- |
+| `none`, `isolated`, unset | Offline: no network card peer and no Wi-Fi. |
+| `egress`, `open` | The emulator's own user-mode networking, which reaches the host and whatever the host reaches. |
+
+An offline emulator is cut on the host side, so nothing in the guest can
+undo it, root included: its network card is backed by a loopback socket with
+no peer (`-net-socket listen=127.0.0.1:<port>`) and the Wi-Fi features are
+off (`-feature -VirtioWifi -feature -Wifi`). Both are needed. With only the
+card cut, Wi-Fi reconnects through the emulator's netsim process about 40
+seconds after boot; the emulator's `restrict=on` user-mode option cuts
+neither.
+
+Before an offline emulator is handed out, the adapter checks it: the host
+listens on a loopback port, the guest tries to reach it at `10.0.2.2` and at
+each default gateway it knows, and reports its addresses. Provisioning fails,
+and the emulator is destroyed, if a connection arrives, the guest holds a
+routable address, or the check cannot run to its end.
+
+What follows from it:
+
+- An offline boot has its own `clean-offline` snapshot, saved on the first
+  offline provision of a variant (one extra boot). The emulator refuses a
+  snapshot saved with Wi-Fi on a boot without it.
+- A challenge peer is unreachable from an offline emulator: start challenges
+  on an `egress` or `open` one.
+- The first boot that prepares a variant (root, Frida, the proxy CA) still has
+  a network. No app under test is on the device then.
+- The card's loopback port accepts a connection from a process on the host.
+
 ## Services
 
 `AcquireService(owner, ServiceRequest)` returns an `envspec.ServiceLease`

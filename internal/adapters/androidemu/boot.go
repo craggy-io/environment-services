@@ -126,6 +126,7 @@ type bootOptions struct {
 	noSnapshot bool // true = cold boot without quickboot load
 	snapshot   string
 	foreground bool // true = show the emulator window instead of -no-window
+	offline    bool // true = no network card peer and no Wi-Fi (see offline.go)
 }
 
 const quickbootDeviceWait = 2 * time.Minute
@@ -187,6 +188,14 @@ func (d *Adapter) bootEmulator(ctx context.Context, envID, avdName string, s env
 	}
 	if s.Resources.CPUs > 0 {
 		args = append(args, "-cores", strconv.Itoa(int(s.Resources.CPUs)))
+	}
+	if bo.offline {
+		netPort, err := freeLoopbackPort()
+		if err != nil {
+			d.freePort(port)
+			return nil, err
+		}
+		args = append(args, offlineArgs(netPort)...)
 	}
 	if s.Params["net.tcpdump"] != "" {
 		// Pin via Spec.Signals in the manager path (host-side file).
@@ -415,17 +424,36 @@ func (d *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 			progress(envspec.Progress{Op: "provision", Stage: stage, EnvID: id, Message: msg})
 		}
 	}
+	// No network unless the posture asks for one. An offline boot has its
+	// own snapshot: the emulator refuses one saved with Wi-Fi.
+	offline := offlineNetwork(s.Network)
 	snapName := "clean"
+	if offline {
+		snapName = offlineSnapshot
+		if !d.snapshotReady(key, offlineSnapshot) {
+			if err := d.prepareOfflineSnapshot(ctx, key, o, progress); err != nil {
+				return nil, fmt.Errorf("android: prepare offline variant: %w", err)
+			}
+		}
+	}
 	if v := s.Params["avd.snapshot"]; v != "" {
 		snapName = v
 	}
 	report("boot", "quickboot from snapshot "+snapName)
-	boot := bootOptions{snapshot: snapName, writable: paramTrue(s, "avd.writable"), foreground: paramTrue(s, "avd.foreground")}
+	boot := bootOptions{snapshot: snapName, writable: paramTrue(s, "avd.writable"), foreground: paramTrue(s, "avd.foreground"), offline: offline}
 	inst, err := bootWithRetry(ctx, boot, report, func() (*Instance, error) {
 		return d.bootEmulator(ctx, id, key, s, boot, progress)
 	})
 	if err != nil {
 		return nil, err
+	}
+	if offline {
+		// Never hand out an emulator that was asked to be offline and is not.
+		report("offline-check", "checking "+inst.serial+" has no way out")
+		if err := d.verifyInstanceOffline(ctx, inst); err != nil {
+			_ = inst.destroy(context.Background())
+			return nil, err
+		}
 	}
 	_, _, _ = d.transport().Run(ctx, inst.serial, "mkdir -p /data/local/tmp/work")
 

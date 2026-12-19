@@ -247,7 +247,11 @@ func parseSnapshotList(out string) []string {
 func (i *Instance) Reset(ctx context.Context, op adapter.OpContext) error {
 	_ = i.dev.DetachCleanup(ctx)
 	if i.writable {
-		if err := i.Load(ctx, op, "clean"); err != nil {
+		clean := "clean"
+		if offlineNetwork(i.spec.Network) {
+			clean = offlineSnapshot
+		}
+		if err := i.Load(ctx, op, clean); err != nil {
 			return err
 		}
 		if err := androiddev.WaitDevice(ctx, i.ad.transport(), i.serial, time.Minute); err != nil {
