@@ -83,6 +83,19 @@ func TestEnvCapOverRealManager(t *testing.T) {
 	if pin["pin"] == "" || pin["running"] != true {
 		t.Fatalf("signals.pin = %v", pin)
 	}
+	// A second caller pinning the same stream shares the pin, and letting
+	// go of one hold leaves the other's recording running.
+	again := invoke("signals.pin", map[string]any{"env": envID, "stream": "env.process@1"})
+	if again["pin"] != pin["pin"] {
+		t.Fatalf("second pin of one stream = %v, want the shared %v", again["pin"], pin["pin"])
+	}
+	if un := invoke("signals.unpin", map[string]any{"pin": pin["pin"]}); un["recording"] != true {
+		t.Fatalf("first unpin of a twice-pinned stream stopped it: %v", un)
+	}
+	if un := invoke("signals.unpin", map[string]any{"pin": pin["pin"]}); un["recording"] != false {
+		t.Fatalf("last unpin left the stream recording: %v", un)
+	}
+	pin = invoke("signals.pin", map[string]any{"env": envID, "stream": "env.process@1"})
 	// Re-pinning and releasing the env must prune pins for that env automatically.
 	rel := invoke("env.release", map[string]any{"env": envID})
 	relOp, _ := rel["operation_id"].(string)

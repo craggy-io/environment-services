@@ -522,7 +522,7 @@ func (s *set) buildSignals() []capability {
 				return out, nil
 			}},
 		{Name: "signals.unpin", Version: 1, Effects: "mutating", OpenWorld: true, Tags: []string{"agent"},
-			Description: "Stop a signals.pin. What was recorded stays queryable (signals.query) and capturable (signals.capture) while it is retained.",
+			Description: "Let go of a signals.pin. A stream pinned more than once keeps recording until every pin of it is unpinned. What was recorded stays queryable (signals.query) and capturable (signals.capture) while it is retained.",
 			Input:       inputSchema[unpinIn](),
 			Handler: func(ctx context.Context, call *call) (any, error) {
 				if err := requireManager(s); err != nil {
@@ -549,9 +549,14 @@ func (s *set) buildSignals() []capability {
 				if err != nil {
 					return nil, err
 				}
-				return map[string]any{"pin": stopped.ID, "env": stopped.Env, "stream": stopped.Stream,
+				out := map[string]any{"pin": stopped.ID, "env": stopped.Env, "stream": stopped.Stream,
 					"since": stopped.Since.Format(time.RFC3339), "until": time.Now().Format(time.RFC3339),
-					"hint": "signals.capture {env, streams, from: since, to: until} stores the recording as an artifact"}, nil
+					"recording": stopped.Holds > 0,
+					"hint":      "signals.capture {env, streams, from: since, to: until} stores the recording as an artifact"}
+				if stopped.Holds > 0 {
+					out["hint"] = fmt.Sprintf("the stream is still recording: %d other signals.pin call(s) hold it. ", stopped.Holds) + out["hint"].(string)
+				}
+				return out, nil
 			}},
 		{Name: "signals.capture", Version: 1, Effects: "long", OpenWorld: true, Tags: []string{"agent"},
 			Description: "Store an already-recorded time range of signals (before/after windows OK) as an artifact. It saves what running collectors recorded and starts none: start streams with signals.pin before the activity. Notes say when a requested stream was not being recorded.",

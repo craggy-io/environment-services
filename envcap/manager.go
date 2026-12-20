@@ -166,6 +166,9 @@ type PinRecord struct {
 	Params json.RawMessage
 	Owner  string
 	Since  time.Time
+	// Holds is set by UnpinStream: the signals.pin calls still holding
+	// the stream. Above zero, the recording goes on.
+	Holds int
 }
 
 // RunningCollector is one live collector instance.

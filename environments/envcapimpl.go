@@ -228,6 +228,10 @@ func (d *EnvCapDeps) PoolCapacities() []envspec.PoolCapacity {
 type pinEntry struct {
 	rec   envcap.PinRecord
 	unpin func()
+	// holds counts the signals.pin calls not yet matched by an unpin. A
+	// stream has one collector, so every caller that pins it shares the
+	// entry; the collector stops when the last of them lets go.
+	holds int
 }
 
 type pinCall struct {
@@ -265,6 +269,7 @@ func (d *EnvCapDeps) PinStream(ctx context.Context, ownerID, envID, stream strin
 	d.mu.Lock()
 	for _, e := range d.pins {
 		if pinKey(e.rec.Env, e.rec.Stream, e.rec.Params) == key {
+			e.holds++
 			rec := e.rec
 			d.mu.Unlock()
 			return rec, nil
@@ -274,6 +279,13 @@ func (d *EnvCapDeps) PinStream(ctx context.Context, ownerID, envID, stream strin
 		d.mu.Unlock()
 		select {
 		case <-call.done:
+			if call.err == nil {
+				d.mu.Lock()
+				if e, ok := d.pins[call.rec.ID]; ok {
+					e.holds++
+				}
+				d.mu.Unlock()
+			}
 			return call.rec, call.err
 		case <-ctx.Done():
 			return envcap.PinRecord{}, ctx.Err()
@@ -301,7 +313,7 @@ func (d *EnvCapDeps) PinStream(ctx context.Context, ownerID, envID, stream strin
 		Params: append(json.RawMessage(nil), params...), Owner: ownerID, Since: time.Now(),
 	}
 	d.mu.Lock()
-	d.pins[rec.ID] = &pinEntry{rec: rec, unpin: unpin}
+	d.pins[rec.ID] = &pinEntry{rec: rec, unpin: unpin, holds: 1}
 	delete(d.pinInflight, key)
 	d.mu.Unlock()
 	call.rec = rec
@@ -309,19 +321,26 @@ func (d *EnvCapDeps) PinStream(ctx context.Context, ownerID, envID, stream strin
 	return rec, nil
 }
 
-// UnpinStream stops one pin's collector activity.
+// UnpinStream lets go of one hold on a pin. The collector activity stops
+// with the last hold; until then the record's Holds says how many remain.
 func (d *EnvCapDeps) UnpinStream(pinID string) (envcap.PinRecord, error) {
 	d.mu.Lock()
 	e, ok := d.pins[pinID]
-	if ok {
-		delete(d.pins, pinID)
-	}
-	d.mu.Unlock()
 	if !ok {
+		d.mu.Unlock()
 		return envcap.PinRecord{}, xlate(fmt.Errorf("%w: pin %s", envspec.ErrNotFound, pinID))
 	}
+	e.holds--
+	rec := e.rec
+	rec.Holds = e.holds
+	if e.holds > 0 {
+		d.mu.Unlock()
+		return rec, nil
+	}
+	delete(d.pins, pinID)
+	d.mu.Unlock()
 	e.unpin()
-	return e.rec, nil
+	return rec, nil
 }
 
 // Pins lists a env's pins; Pins("") lists every pin (unpin lookup).
