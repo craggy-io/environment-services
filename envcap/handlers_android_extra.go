@@ -21,6 +21,13 @@ const MaxInlineAPK = 40 << 20
 // MaxShellOutput is the maximum output returned by env.android.shell.
 const MaxShellOutput = 32 << 20
 
+// DefaultShellSeconds and MaxShellSeconds bound one env.android.shell
+// command: the limit when the caller names none, and the most it may ask for.
+const (
+	DefaultShellSeconds = 120
+	MaxShellSeconds     = 900
+)
+
 const (
 	backupRejected = "rejected"
 	backupEmpty    = "empty"
@@ -67,8 +74,21 @@ func (s *set) buildAndroidDeviceExtras() []capability {
 				if in.Root {
 					run = dev.RootShell
 				}
-				output, exit, err := run(ctx, in.Cmd)
+				limit := in.TimeoutSeconds
+				switch {
+				case limit < 0 || limit > MaxShellSeconds:
+					return nil, &agentError{Code: "invalid", Message: fmt.Sprintf("env.android.shell timeout_seconds must be between 1 and %d", MaxShellSeconds)}
+				case limit == 0:
+					limit = DefaultShellSeconds
+				}
+				runCtx, cancel := context.WithTimeout(ctx, time.Duration(limit)*time.Second)
+				defer cancel()
+				output, exit, err := run(runCtx, in.Cmd)
 				if err != nil {
+					if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+						return nil, &agentError{Code: "unavailable",
+							Message: fmt.Sprintf("command did not finish within %d seconds and was stopped; a command that waits on the device (am start -W, logcat without -d) needs a form that returns, or a longer timeout_seconds (at most %d)", limit, MaxShellSeconds)}
+					}
 					return nil, err
 				}
 				if len(output) > MaxShellOutput {

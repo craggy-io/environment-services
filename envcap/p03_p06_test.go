@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	registry "github.com/craggy-io/capability-services/registry"
 	"github.com/craggy-io/environment-services/envcap"
@@ -127,6 +128,19 @@ func TestAndroidDeviceExtraCapabilitiesAndSecretHandles(t *testing.T) {
 	}
 	if !dev.lastRoot || strings.Contains(string(sRaw), "TOPSECRET") || !strings.Contains(string(sRaw), "[REDACTED]") {
 		t.Fatalf("expected root + redacted shell output, got root=%v out=%s", dev.lastRoot, sRaw)
+	}
+
+	// A command that never returns is stopped at its limit with an error
+	// that says so, instead of holding the caller until the caller is killed.
+	dev.shellHangs = true
+	began := time.Now()
+	_, err = v.Invoke(ctx, "env.android.shell", json.RawMessage(`{"env":"`+prov.Env+`","cmd":"am start -W -n x/.Y","timeout_seconds":1}`))
+	if err == nil || !strings.Contains(err.Error(), "did not finish within 1 seconds") || time.Since(began) > 10*time.Second {
+		t.Fatalf("a hung command should stop at its limit, got %v after %s", err, time.Since(began))
+	}
+	dev.shellHangs = false
+	if _, err = v.Invoke(ctx, "env.android.shell", json.RawMessage(`{"env":"`+prov.Env+`","cmd":"id","timeout_seconds":901}`)); err == nil || !strings.Contains(err.Error(), "timeout_seconds") {
+		t.Fatalf("a limit above the maximum should be refused, got %v", err)
 	}
 
 	// 3. app.start, app.stop, uninstall, install-bytes

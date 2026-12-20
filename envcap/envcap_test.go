@@ -420,6 +420,7 @@ type fakeDevice struct {
 	installed   string
 	packages    map[string]envspec.PackageSnapshot
 	shellOut    string
+	shellHangs  bool
 	shellExit   int
 	lastRoot    bool
 	started     []string
@@ -437,6 +438,12 @@ func (d *fakeDevice) Serial() string {
 }
 func (d *fakeDevice) Shell(ctx context.Context, cmd string) (string, int, error) {
 	d.lastRoot = false
+	if d.shellHangs {
+		// A command that waits on the device for ever, such as am start -W
+		// on an activity that never reports.
+		<-ctx.Done()
+		return "", -1, ctx.Err()
+	}
 	if d.shellOut != "" {
 		return d.shellOut, d.shellExit, nil
 	}

@@ -48,6 +48,10 @@ type androidShellIn struct {
 	Env  string `json:"env" jsonschema:"environment id (env_…) of an Android environment"`
 	Cmd  string `json:"cmd" jsonschema:"command line run by the device's own shell"`
 	Root bool   `json:"root,omitempty" jsonschema:"run as root (adbd as root or su); fails on an image without root"`
+	// TimeoutSeconds bounds the command. A command that waits on the device
+	// (am start -W on an activity that never reports, logcat without -d)
+	// would otherwise hold its caller until the caller is stopped.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty" jsonschema:"stop the command after this many seconds (default 120, at most 900)"`
 }
 
 type androidPackageIn struct {
