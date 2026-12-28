@@ -2,8 +2,8 @@
 
 `envcap` projects a manager into a
 [`capability-services`](https://github.com/craggy-io/capability-services)
-registry: `Capabilities(Deps)` returns `registry.Capability` values (33,
-grouped by `Groups()`), ready for `Registry.Add`/`AddGroup`, so every
+registry: `Capabilities(Deps)` returns `registry.Capability` values,
+grouped by `Groups()`, ready for `Registry.Add`/`AddGroup`, so every
 registry projection (HTTP, MCP, tools, Starlark) sees the same surface.
 
 Import path: `github.com/craggy-io/environment-services/envcap`.
@@ -19,12 +19,12 @@ structurally (compile-time asserted in `environments`). envcap imports no
 Starlark: hosts assemble a Starlark surface themselves
 (capability-services' `starlarkcap`).
 
-## The 33 capabilities
+## Capability groups
 
 | Group | Capabilities |
 | --- | --- |
 | `env` | `env.status`, `env.profiles.list`, `env.provision`, `env.attach`, `env.list`, `env.get`, `env.release`, `env.keepalive`, `env.exec`, `env.fs.list`, `env.fs.stat`, `env.push`, `env.pull`, `env.snapshot.save`, `env.snapshot.load`, `env.snapshot.list` |
-| `env.android` | `env.android.install`, `env.android.screenshot`, `env.android.input`, `env.android.type-secret`, `env.android.frida.hook` |
+| `env.android` | `env.android.install`, `env.android.screenshot`, `env.android.input`, `env.android.type-secret`, `env.android.frida.hook`, `env.android.actor.act` and device/package operations |
 | `host` | `host.status` |
 | `signals` | `signals.streams.list`, `signals.query`, `signals.tail`, `signals.pin`, `signals.unpin`, `signals.capture` |
 | `rules` | `rules.load`, `rules.unload`, `rules.list`, `rules.test`, `rules.triggers.wait` |
@@ -36,6 +36,30 @@ Errors carry stable codes, recovery hints, and — for unavailability — a
 reason (`no_capacity`, `backend_down`, …) so agents can decide whether to
 retry. Long operations report `envspec.Progress` verbatim as registry job
 progress.
+
+### Ordinary application actor
+
+`env.android.actor.act` accepts `env` and a structured `action` object using
+the bundled `lab.craggy.actor` protocol. It accepts no shell command or root
+flag. Intent operations require an explicit `package/class`; content operations
+require an exact host-approved authority. Implicit intents and other targets
+are denied. Supported operations are `start-activity`, `start-service`,
+`bind-service`, `transact`, `broadcast`, `query`, `read` and `call`.
+
+The trusted host supplies `Deps.AndroidActor` with the actor APK SHA-256 and
+target package/APK SHA-256/authority declarations. Omitting it denies actions.
+Do not derive this grant from the action being tested. The capability resolves
+the environment through the normal owner/lease checks, observes both installed
+packages before and after, requires distinct application UIDs and matching code
+digests, and compares the actor-reported UID to the observed actor UID.
+
+The shell only delivers a base64 envelope to the fixed actor entrypoint. Root
+only collects/removes the fixed actor-owned nonce result file; root never
+executes the submitted action. The result retains complete actor JSON, its
+digest, timings and package snapshots. An absent complete result is
+`confirmed: false, outcome: unconfirmed`, and establishes no attack outcome.
+These receipts attribute execution; independent impact observation is still
+required. This does not confine a separate desktop coding session.
 
 For a USB device already authorised for ADB debugging, use
 `env.attach {"serial":"DEVICE_SERIAL","key":"optional-retry-key"}`.

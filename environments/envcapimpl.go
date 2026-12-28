@@ -338,8 +338,10 @@ func (d *EnvCapDeps) UnpinStream(pinID string) (envcap.PinRecord, error) {
 		return rec, nil
 	}
 	delete(d.pins, pinID)
-	d.mu.Unlock()
+	// Serialize the last hold's stop with admission of a replacement pin.
+	// The unpin callback only touches core activity state, not this mutex.
 	e.unpin()
+	d.mu.Unlock()
 	return rec, nil
 }
 

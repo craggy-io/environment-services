@@ -17,9 +17,8 @@ import (
 	"github.com/craggy-io/environment-services/envspec"
 )
 
-// Deps wires the capability set. Only three fields: the manager
-// surface, the artifact bridge (nil = artifact-producing paths
-// degrade to inline/count-only results), and the owner resolver.
+// Deps wires the manager surface, artifact bridge, trusted owner resolver,
+// durable loan state and optional ordinary-actor target grant.
 type Deps struct {
 	Manager   Manager
 	Artifacts Artifacts
@@ -29,6 +28,9 @@ type Deps struct {
 	// StateDir optionally persists env.lend loan records (loans.json)
 	// across process restarts. When empty, loans are tracked in memory.
 	StateDir string
+	// AndroidActor is a trusted host grant for the fixed ordinary-app actor.
+	// Nil denies actor actions. Capability arguments cannot change this grant.
+	AndroidActor *AndroidActorPolicy
 }
 
 // capability is one definition in the package's internal shape;

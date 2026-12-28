@@ -115,6 +115,10 @@ func (m *Manager) PinCollector(ctx context.Context, envID, stream string, params
 			act.Desired = "stopped"
 			act.State = store.ActivityStopping
 			_ = m.store.UpdateActivity(act)
+			// A completed final unpin must have stopped its runner. Otherwise
+			// an immediate re-pin resets the row to pending while that runner
+			// remains alive, and no new running acknowledgement is emitted.
+			m.acts.stop(key)
 			m.acts.wakeUp()
 		})
 	}

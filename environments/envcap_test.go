@@ -96,6 +96,12 @@ func TestEnvCapOverRealManager(t *testing.T) {
 		t.Fatalf("last unpin left the stream recording: %v", un)
 	}
 	pin = invoke("signals.pin", map[string]any{"env": envID, "stream": "env.process@1"})
+	// Final-unpin followed by immediate re-pin used to race the still-live
+	// collector: its row became pending with no new acknowledgement.
+	for i := 0; i < 20; i++ {
+		invoke("signals.unpin", map[string]any{"pin": pin["pin"]})
+		pin = invoke("signals.pin", map[string]any{"env": envID, "stream": "env.process@1"})
+	}
 	// Re-pinning and releasing the env must prune pins for that env automatically.
 	rel := invoke("env.release", map[string]any{"env": envID})
 	relOp, _ := rel["operation_id"].(string)

@@ -207,7 +207,8 @@ func (s *set) buildAndroid() []capability {
 					"hint": "signals.unpin {pin} stops the hook"}, nil
 			}},
 	}
-	return append(caps, s.buildAndroidDeviceExtras()...)
+	caps = append(caps, s.buildAndroidDeviceExtras()...)
+	return append(caps, s.buildAndroidActor())
 }
 
 type signalsQueryIn struct {
