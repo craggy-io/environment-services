@@ -411,6 +411,7 @@ func (s *set) provisionMounted(ctx context.Context, req ProvisionRequest) (EnvRe
 		return EnvResult{}, err
 	}
 	var res EnvResult
+	started := time.Now().Truncate(time.Second) // as coarse as a store may keep Created
 	_, err = s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 		sources := map[string]envspec.Source{}
 		for _, id := range inputs {
@@ -437,9 +438,9 @@ func (s *set) provisionMounted(ctx context.Context, req ProvisionRequest) (EnvRe
 	if err != nil {
 		return EnvResult{}, err
 	}
-	// The provision's own id, so a repeated keyed call records the same mount
-	// again instead of a second one.
-	op, err = s.operation(ctx, "env.mount@1", res.OperationID, res.Env, inputs)
+	// An operation of its own, as each push has: a keyed call repeated by
+	// another run or step is recorded against that one too.
+	op, err = s.operation(ctx, "env.mount@1", "", res.Env, inputs)
 	if err == nil {
 		_, err = s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
 			for _, mt := range mounts {
@@ -451,10 +452,15 @@ func (s *set) provisionMounted(ctx context.Context, req ProvisionRequest) (EnvRe
 		})
 	}
 	if err != nil {
+		err = fmt.Errorf("record the mounts of %s: %w", res.Env, err)
 		// An environment that holds an artifact nothing recorded would hand
-		// out files with no trace of where they came from.
-		_, relErr := s.deps.Manager.ReleaseEnv(context.WithoutCancel(ctx), res.Env)
-		return EnvResult{}, errors.Join(fmt.Errorf("record the mounts of %s: %w", res.Env, err), relErr)
+		// out files with no trace of where they came from. One that was there
+		// before this call was recorded by the call that made it.
+		if !res.Info.Created.Before(started) {
+			_, relErr := s.deps.Manager.ReleaseEnv(context.WithoutCancel(ctx), res.Env)
+			err = errors.Join(err, relErr)
+		}
+		return EnvResult{}, err
 	}
 	return res, nil
 }

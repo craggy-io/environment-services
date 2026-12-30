@@ -90,11 +90,11 @@ artifact appears read-only at `path` without a copy per container (see
 [environments](environments.md#artifact-mounts)). Its access rules are those
 of `env.push`. The handler opens every artifact with `ArtifactRun.Source`
 before anything is provisioned, also when a volume already holds it. It then
-records an `env.mount@1` operation whose `Inputs` are the artifacts, whose
-`ID` is the provision's own operation, and which carries one `Evidence` per
-mount with its path. A host that treats `env.push@1` as putting an artifact
+records an `env.mount@1` operation whose `Inputs` are the artifacts and
+which carries one `Evidence` per mount with its path. A keyed provision that
+is repeated records its mounts again, for the call that repeated it. A host that treats `env.push@1` as putting an artifact
 into an environment must treat `env.mount@1` the same way. If the record
-fails, the environment is released and the provision fails.
+fails, the provision fails, and an environment it created is released.
 
 Artifact publication is a port owned here — this module has **no
 artifact-services dependency**. The host implements `Artifacts.Run` once

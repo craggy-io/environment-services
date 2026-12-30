@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	registry "github.com/craggy-io/capability-services/registry"
 
@@ -18,11 +19,14 @@ type mountManager struct {
 	*fakeManager
 	reqs     []envcap.ProvisionRequest
 	released []string
+	created  time.Time
 }
 
 func (m *mountManager) ProvisionEnv(ctx context.Context, req envcap.ProvisionRequest) (envcap.EnvResult, error) {
 	m.reqs = append(m.reqs, req)
-	return m.fakeManager.ProvisionEnv(ctx, req)
+	res, err := m.fakeManager.ProvisionEnv(ctx, req)
+	res.Info.Created = m.created
+	return res, err
 }
 
 func (m *mountManager) ReleaseEnv(ctx context.Context, id string) (envcap.EnvResult, error) {
@@ -63,18 +67,18 @@ func TestProvisionMounts(t *testing.T) {
 		t.Fatalf("an artifact nobody asked for: %v", err)
 	}
 	op := a.ops[len(a.ops)-1]
-	if op.Capability != "env.mount@1" || op.ID != out["operation_id"] || op.Env != out["env"] || op.Generation != 1 ||
+	if op.Capability != "env.mount@1" || op.ID == "" || op.Env != out["env"] || op.Generation != 1 ||
 		len(op.Envs) != 1 || len(op.Inputs) != 1 || op.Inputs[0] != id {
 		t.Fatalf("recorded operation = %+v", op)
 	}
 	if len(a.evid) != 1 || a.evid[0].Path != "/work/in/source" || a.evid[0].Environment != out["env"] {
 		t.Fatalf("evidence = %+v", a.evid)
 	}
-	// The same key again: the same environment and the same record.
+	// The same key again: the same environment, recorded for this call too.
 	if _, err := provisionCall(t, m, a, in); err != nil {
 		t.Fatal(err)
 	}
-	if last := a.ops[len(a.ops)-1]; last.ID != op.ID || last.Env != op.Env {
+	if last := a.ops[len(a.ops)-1]; last.Capability != "env.mount@1" || last.ID == op.ID || last.Env != op.Env {
 		t.Fatalf("a repeat recorded %+v", last)
 	}
 }
@@ -107,8 +111,14 @@ func (a refusesMounts) Run(ctx context.Context, op envcap.Operation, fn func(con
 func TestProvisionMountsUnrecordedIsReleased(t *testing.T) {
 	m, a := &mountManager{fakeManager: newFakeManager()}, newFakeArtifacts()
 	id := a.seed(map[string][]byte{"x": []byte("1")})
-	_, err := provisionCall(t, m, refusesMounts{a}, `{"profile":"linux-tools","mounts":[{"artifact":"`+id+`","path":"in"}]}`)
-	if err == nil || len(m.released) != 1 {
-		t.Fatalf("err = %v, released %v", err, m.released)
+	in := `{"profile":"linux-tools","mounts":[{"artifact":"` + id + `","path":"in"}]}`
+	for _, tc := range []struct {
+		created time.Time
+		release int
+	}{{time.Now().Add(-time.Hour), 0}, {time.Now().Add(time.Second), 1}} {
+		m.created, m.released = tc.created, nil
+		if _, err := provisionCall(t, m, refusesMounts{a}, in); err == nil || len(m.released) != tc.release {
+			t.Fatalf("created %s: err = %v, released %v", tc.created, err, m.released)
+		}
 	}
 }
