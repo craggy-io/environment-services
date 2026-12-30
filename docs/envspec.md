@@ -12,7 +12,7 @@ Import path: `github.com/craggy-io/environment-services/envspec`.
 
 | Area | Types |
 | --- | --- |
-| Requests | `Spec`, `Profile`, `Build`, `Resources`, `Kind` (`container`, `android`, `host`), `Network`, `AndroidOptions`, `HostOptions`, `CredRequest`, `SignalRequest`, `Owner` |
+| Requests | `Spec`, `Profile`, `Build`, `Resources`, `Kind` (`container`, `android`, `host`), `Network`, `AndroidOptions`, `HostOptions`, `Mount`, `CredRequest`, `SignalRequest`, `Owner` |
 | Holder surface | `Handle` (`ID`, `Info`, `Exec`, `Push`, `Pull`, `Release`), `Cmd{Argv, Env, Timeout}`, `Source`/`Sink` with `MemSource`/`NewMemSink`, `Entry`, `TransferStats`, `Progress` (+ `Throttled`) |
 | Read models | `Info` (with `Conditions []Condition`), `LifecycleEvent`, `HostSnapshot`, `HostCapacity`, `PoolCapacity`, `ProfileStatus`, `State` |
 | Signals | `SignalEvent`, `Selector`, `Filter`/`Predicate`/`Op`, `Quality`/`Gap`, `Coverage`, `RangeMeta`, `StreamState`, stream-name constants (`StreamAndroidCrash = "android.crash@2"`, …) and every stream payload type (`CrashEvent`, `StateEvent`, `FridaData`, `FlowData`, …) |
@@ -39,6 +39,8 @@ Import path: `github.com/craggy-io/environment-services/envspec`.
 - **Required signals block readiness.** `SignalRequest.Required` pins block
   the provision barrier until the collector acknowledges; the default is
   best-effort.
+- **Mounts are read-only.** `Spec.Mounts` names artifacts by ID; there is no
+  writable form. See [environments](environments.md#artifact-mounts).
 - **Published container TCP port.** `Spec.PublishedTCPPort` exposes exactly
   one target port on an ephemeral host loopback port. The assigned address is
   `Info.Endpoints["tcp"]`. Docker requires an `open` or `egress` network;

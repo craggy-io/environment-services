@@ -85,6 +85,17 @@ a retry mints a new job bound to the same operation). `Operation.ID` is
 always set; `Operation.JobID` comes from the registry JobID, never the
 owner's job; `WithParentOperation` threads a parent operation through ctx.
 
+`env.provision` takes `mounts: [{artifact, path}]` for containers: the
+artifact appears read-only at `path` without a copy per container (see
+[environments](environments.md#artifact-mounts)). Its access rules are those
+of `env.push`. The handler opens every artifact with `ArtifactRun.Source`
+before anything is provisioned, also when a volume already holds it. It then
+records an `env.mount@1` operation whose `Inputs` are the artifacts, whose
+`ID` is the provision's own operation, and which carries one `Evidence` per
+mount with its path. A host that treats `env.push@1` as putting an artifact
+into an environment must treat `env.mount@1` the same way. If the record
+fails, the environment is released and the provision fails.
+
 Artifact publication is a port owned here — this module has **no
 artifact-services dependency**. The host implements `Artifacts.Run` once
 over its artifact store (`nil` degrades artifact paths to inline/count-only

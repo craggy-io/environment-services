@@ -37,9 +37,16 @@ go test ./internal/adapters/docker -count=1 -v
 ```
 
 They require a responding Docker daemon and may pull or build images. The
-80,000-file transfer gate is skipped with `-short`; the backend-start test
+80,000-file transfer gate and the 100,000-file mount gate are skipped with `-short`; the backend-start test
 also needs `CRAGGY_TEST_DOCKER_BOOT=1` and a machine where Docker Desktop is
 stopped. These tests are separate from the normal suite.
+
+On 2026-12-30 the mount tests (`TestDockerMount*`) passed on Docker Desktop
+29.9 for Windows. As `nobody` and as root, a container read its mounted
+artifact, could not write, delete, rename, change modes or remount it, and saw
+no other artifact. A volume in use survived an eviction. A 100,000-file tree
+took 17.5 s to mount the first time and 0.6 s the second. Recovery of a volume
+after a real power cut was not tested.
 
 The [leased browser](browsers.md) test is also opt-in. It builds the pinned
 browser profile on first use, unless `ENVIRONMENT_BROWSER_TEST_IMAGE` names

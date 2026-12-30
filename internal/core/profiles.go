@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -316,6 +317,10 @@ func mergeSpec(p envspec.Profile, s envspec.Spec) (envspec.Spec, error) {
 	if out.PublishedTCPPort != 0 && out.Kind != envspec.Container {
 		return out, Invalidf("published_tcp_port is only supported for container environments")
 	}
+	var err error
+	if out.Mounts, err = cleanMounts(out.Kind, out.Mounts); err != nil {
+		return out, err
+	}
 	if len(p.AllowNetworks) > 0 {
 		ok := false
 		for _, n := range p.AllowNetworks {
@@ -354,6 +359,49 @@ func mergeSpec(p envspec.Profile, s envspec.Spec) (envspec.Spec, error) {
 			out.Params[k] = v
 		}
 	}
+	return out, nil
+}
+
+// cleanMounts returns the mounts with their paths made absolute, in path
+// order, so the same request always has the same digest.
+func cleanMounts(kind envspec.Kind, mounts []envspec.Mount) ([]envspec.Mount, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+	if kind != envspec.Container {
+		return nil, Invalidf("mounts are only supported for container environments")
+	}
+	const workspace = "/work"
+	within := func(p, dir string) bool { return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/") }
+	out := make([]envspec.Mount, 0, len(mounts))
+	for _, mt := range mounts {
+		if mt.Artifact == "" || strings.TrimSpace(mt.Path) == "" {
+			return nil, Invalidf("a mount needs an artifact and a path")
+		}
+		p := mt.Path
+		if !strings.HasPrefix(p, "/") {
+			p = workspace + "/" + p
+		}
+		p = path.Clean(p)
+		if strings.ContainsAny(p, "\\\x00") {
+			return nil, Invalidf("mount path %q is not a container path", mt.Path)
+		}
+		if within(workspace, p) {
+			return nil, Invalidf("mount path %q would make the workspace %s read-only; use a folder inside it", mt.Path, workspace)
+		}
+		for _, dir := range []string{"/proc", "/sys", "/dev", "/run"} {
+			if within(p, dir) {
+				return nil, Invalidf("mount path %q is in %s, which belongs to the runtime", mt.Path, dir)
+			}
+		}
+		for _, other := range out {
+			if within(p, other.Path) || within(other.Path, p) {
+				return nil, Invalidf("mount paths %q and %q overlap", other.Path, p)
+			}
+		}
+		out = append(out, envspec.Mount{Artifact: mt.Artifact, Path: p})
+	}
+	slices.SortFunc(out, func(a, b envspec.Mount) int { return strings.Compare(a.Path, b.Path) })
 	return out, nil
 }
 

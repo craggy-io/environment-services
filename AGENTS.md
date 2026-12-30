@@ -25,6 +25,7 @@ projections, shims or deprecation.
 | Starlark signal rules | `internal/rules` on script-services |
 | Credential delivery (lease through the port, deliver, end with the environment) | `internal/core/creds.go` behind `environments.Credentials`; the library keeps no credential |
 | Secret redaction | `internal/redact` (`Secret.Reveal` never leaves `internal/`; the redactor knows only what the manager redeemed) |
+| Read-only artifact mounts (one Docker volume per artifact, filled once) | `internal/adapters/docker/volumes.go` behind `adapter.Mounter`; access checks and the `env.mount@1` record are `envcap`'s |
 | File-tree transfer | `internal/xfer` (tar, manifests, delta); runtimes move tar through `adapter.Transferrer` (Android: device `tar` over adb) |
 
 Public surface is exactly `envspec`, `environments`, `envcap` (production)

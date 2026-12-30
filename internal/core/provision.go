@@ -23,6 +23,7 @@ type provisionOpts struct {
 	progress   func(envspec.Progress)
 	noWait     bool
 	requestKey string
+	sources    adapter.MountSources
 }
 
 // OnProgress receives throttled stage progress.
@@ -36,6 +37,11 @@ func NoWait() ProvisionOption { return func(o *provisionOpts) { o.noWait = true 
 // WithRequestKey sets the idempotency key (overrides Spec.Key).
 func WithRequestKey(key string) ProvisionOption {
 	return func(o *provisionOpts) { o.requestKey = key }
+}
+
+// WithMountSources reads the artifacts Spec.Mounts names.
+func WithMountSources(sources adapter.MountSources) ProvisionOption {
+	return func(o *provisionOpts) { o.sources = sources }
 }
 
 func requestDigest(merged envspec.Spec, owner envspec.Owner, attach bool) string {
@@ -180,8 +186,9 @@ func (m *Manager) acquire(ctx context.Context, o envspec.Owner, s envspec.Spec, 
 	e, lease, err := m.insertAcquire(ctx, acquireInsert{
 		owner: o, merged: merged, profile: profileName, profileDef: ps.p,
 		key: key, digest: digest, scope: scope, attach: attach, ad: ad,
-		noWait: po.noWait, report: report,
+		noWait: po.noWait, report: report, sources: po.sources,
 	})
+	defer m.forgetMountSources(e.ID)
 	if err != nil {
 		return Handle{}, err
 	}
@@ -217,6 +224,22 @@ type acquireInsert struct {
 	noWait     bool
 	report     func(envspec.Progress)
 	warm       bool // system warm-pool provision: unowned, no join
+	sources    adapter.MountSources
+}
+
+// The sources of an acquire in progress are kept by environment, because the
+// operation loop may drive it before the call that asked for it does. They
+// are never durable: after a restart there are none.
+func (m *Manager) mountSources(envID string) adapter.MountSources {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sources[envID]
+}
+
+func (m *Manager) forgetMountSources(envID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.sources, envID)
 }
 
 // insertAcquire performs, serialised: idempotent join, quotas, warm claim,
@@ -381,12 +404,19 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 		} else if in.merged.TTL > 0 {
 			lease.Expires = now.Add(in.merged.TTL)
 		}
+		if in.sources != nil {
+			m.mu.Lock()
+			m.sources[id] = in.sources
+			m.mu.Unlock()
+		}
 		e2, op2, existed, err := m.store.InsertProvision(e, op, lease, now)
 		m.provMu.Unlock()
 		if err != nil {
+			m.forgetMountSources(id)
 			return store.Env{}, store.Lease{}, err
 		}
 		if existed {
+			m.forgetMountSources(id)
 			return m.joinAcquire(ctx, op2)
 		}
 		return e2, lease, nil
@@ -421,7 +451,7 @@ func (m *Manager) joinAcquire(ctx context.Context, op store.Operation) (store.En
 }
 
 func warmEligible(merged envspec.Spec, p envspec.Profile) bool {
-	if len(merged.Creds) > 0 || len(merged.Signals) > 0 {
+	if len(merged.Creds) > 0 || len(merged.Signals) > 0 || len(merged.Mounts) > 0 {
 		return false
 	}
 	def, err := mergeSpec(p, envspec.Spec{Profile: p.Name})
@@ -629,6 +659,13 @@ func (m *Manager) driveAcquire(ctx context.Context, e store.Env, op store.Operat
 		}
 		dispatched = true
 		inst, dispatchErr = att.Attach(ctx, oc, merged, progressWithID)
+	} else if len(merged.Mounts) > 0 {
+		mo, ok := ad.(adapter.Mounter)
+		if !ok {
+			return m.failAcquire(ctx, e, op, fmt.Errorf("%w: adapter cannot mount artifacts", adapter.ErrUnsupported), false)
+		}
+		dispatched = true
+		inst, dispatchErr = mo.CreateMounted(ctx, oc, merged, m.mountSources(e.ID), progressWithID)
 	} else {
 		cr, ok := ad.(adapter.Creator)
 		if !ok {

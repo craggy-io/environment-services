@@ -254,6 +254,12 @@ type provisionIn struct {
 	Foreground bool         `json:"foreground,omitempty" jsonschema:"show the Android emulator window; the default boots headless"`
 	Overrides  *overridesIn `json:"overrides,omitempty" jsonschema:"adjustments to the profile's spec"`
 	Spec       *specJSON    `json:"spec,omitempty" jsonschema:"full ad-hoc spec (advanced)"`
+	Mounts     []mountIn    `json:"mounts,omitempty" jsonschema:"artifacts to mount read-only in a container; for a large tree this is much faster than env.push, because the copy is kept and mounted again"`
+}
+
+type mountIn struct {
+	Artifact string `json:"artifact" jsonschema:"artifact id to mount"`
+	Path     string `json:"path" jsonschema:"folder the files appear in, read-only, e.g. in/source; relative to the workspace"`
 }
 
 type overridesIn struct {
@@ -339,7 +345,8 @@ func (s *set) handleProvision(ctx context.Context, call *call) (any, error) {
 				Hint:    "env.profiles.list lists the profiles and when to choose each"}
 		}
 	}
-	if in.Profile != "" && in.Key != "" {
+	// A borrowed environment has its lender's mounts, not these.
+	if in.Profile != "" && in.Key != "" && len(in.Mounts) == 0 {
 		if out, ok := s.borrowedProvision(owner, in.Profile, in.Key); ok {
 			return out, nil
 		}
@@ -361,6 +368,9 @@ func (s *set) handleProvision(ctx context.Context, call *call) (any, error) {
 		spec.Params = in.Spec.Params
 	}
 	in.Overrides.apply(&spec)
+	for _, mt := range in.Mounts {
+		spec.Mounts = append(spec.Mounts, envspec.Mount{Artifact: strings.TrimSpace(mt.Artifact), Path: mt.Path})
+	}
 	if in.Foreground {
 		if spec.Params == nil {
 			spec.Params = map[string]string{}
@@ -369,7 +379,7 @@ func (s *set) handleProvision(ctx context.Context, call *call) (any, error) {
 	}
 	// The durable operation is started inside ProvisionEnv before
 	// anything is dispatched; its id is stamped distinctly below.
-	res, err := s.deps.Manager.ProvisionEnv(ctx, ProvisionRequest{
+	res, err := s.provisionMounted(ctx, ProvisionRequest{
 		Owner: owner, Spec: spec, Progress: call.Progress, NoWait: in.NoWait,
 	})
 	if err != nil {
@@ -378,6 +388,75 @@ func (s *set) handleProvision(ctx context.Context, call *call) (any, error) {
 	call.opid = res.OperationID
 	out := map[string]any{"env": res.Env, "info": viewInfo(res.Info)}
 	return s.stampLifecycle(ctx, out, res), nil
+}
+
+// provisionMounted provisions, and for a spec with mounts does what env.push
+// does for a copy: the bridge opens every artifact first, so its access checks
+// hold even when a volume already has the tree, and the mount is recorded
+// against the environment before the caller learns its id.
+func (s *set) provisionMounted(ctx context.Context, req ProvisionRequest) (EnvResult, error) {
+	mounts := req.Spec.Mounts
+	if len(mounts) == 0 {
+		return s.deps.Manager.ProvisionEnv(ctx, req)
+	}
+	if s.deps.Artifacts == nil {
+		return EnvResult{}, &agentError{Code: "unavailable", Message: "mounts need an artifact store, and this host has none"}
+	}
+	inputs := make([]string, 0, len(mounts))
+	for _, mt := range mounts {
+		inputs = append(inputs, mt.Artifact)
+	}
+	op, err := s.operation(ctx, "env.provision@1", "", "", inputs)
+	if err != nil {
+		return EnvResult{}, err
+	}
+	var res EnvResult
+	_, err = s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
+		sources := map[string]envspec.Source{}
+		for _, id := range inputs {
+			if _, ok := sources[id]; ok {
+				continue
+			}
+			src, err := run.Source(ctx, id)
+			if err != nil {
+				return err
+			}
+			sources[id] = src
+		}
+		req.Sources = func(_ context.Context, id string) (envspec.Source, error) {
+			src, ok := sources[id]
+			if !ok {
+				return nil, fmt.Errorf("%w: artifact %s was not asked for", envspec.ErrInvalid, id)
+			}
+			return src, nil
+		}
+		var err error
+		res, err = s.deps.Manager.ProvisionEnv(ctx, req)
+		return err
+	})
+	if err != nil {
+		return EnvResult{}, err
+	}
+	// The provision's own id, so a repeated keyed call records the same mount
+	// again instead of a second one.
+	op, err = s.operation(ctx, "env.mount@1", res.OperationID, res.Env, inputs)
+	if err == nil {
+		_, err = s.deps.Artifacts.Run(ctx, op, func(ctx context.Context, run ArtifactRun) error {
+			for _, mt := range mounts {
+				if err := run.Record(ctx, Evidence{Environment: res.Env, Image: res.Info.Image, Path: mt.Path}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if err != nil {
+		// An environment that holds an artifact nothing recorded would hand
+		// out files with no trace of where they came from.
+		_, relErr := s.deps.Manager.ReleaseEnv(context.WithoutCancel(ctx), res.Env)
+		return EnvResult{}, errors.Join(fmt.Errorf("record the mounts of %s: %w", res.Env, err), relErr)
+	}
+	return res, nil
 }
 
 type attachIn struct {

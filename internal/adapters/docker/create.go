@@ -51,6 +51,12 @@ func (i *Instance) ImageDigest() string { return i.image }
 // name with a keepalive command. A retry with the same env ID finds
 // the container by that name instead of creating a second one.
 func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Spec, progress func(envspec.Progress)) (adapter.Instance, error) {
+	return a.CreateMounted(ctx, op, s, nil, progress)
+}
+
+// CreateMounted is Create with the trees the spec mounts. Each comes from a
+// complete volume, which the container then keeps in place.
+func (a *Adapter) CreateMounted(ctx context.Context, op adapter.OpContext, s envspec.Spec, sources adapter.MountSources, progress func(envspec.Progress)) (adapter.Instance, error) {
 	id := op.EnvID
 	if id == "" {
 		return nil, fmt.Errorf("%w: docker create needs an env id", envspec.ErrInvalid)
@@ -92,6 +98,28 @@ func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 		digest, _, _ = a.imageDigest(ctx, image)
 	}
 
+	// Create from the resolved image ID, not the mutable tag, so the
+	// recorded digest is the image that actually ran even if the tag
+	// moved between ensure and create.
+	createImage := image
+	if digest != "" {
+		createImage = digest
+	}
+	held := &heldMounts{}
+	if len(s.Mounts) > 0 {
+		if a.volumes == nil {
+			return nil, fmt.Errorf("%w: no artifact volumes", adapter.ErrUnsupported)
+		}
+		report("mount", "mounting artifacts", 0, 0, "")
+		var err error
+		if held, err = a.volumes.hold(ctx, createImage, s.Mounts, sources, func(done, total int64) {
+			report("mount", "copying the artifact into its volume", done, total, "bytes")
+		}); err != nil {
+			return nil, err
+		}
+		defer held.release()
+	}
+
 	// Per-environment network.
 	netName := networkNameFor(id)
 	createdNet := ""
@@ -131,13 +159,6 @@ func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 		cpuQuota = int64(s.Resources.CPUs * 100000)
 	}
 	pids := int64(512)
-	// Create from the resolved image ID, not the mutable tag, so the
-	// recorded digest is the image that actually ran even if the tag
-	// moved between ensure and create.
-	createImage := image
-	if digest != "" {
-		createImage = digest
-	}
 	create, err := a.cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name: name,
 		Config: &container.Config{
@@ -159,7 +180,8 @@ func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 				CPUPeriod:  cpuPeriod,
 				PidsLimit:  &pids,
 			},
-			Tmpfs: map[string]string{"/run/secrets": "rw,noexec,nosuid,size=16m,mode=755"},
+			Mounts: held.mounts,
+			Tmpfs:  map[string]string{"/run/secrets": "rw,noexec,nosuid,size=16m,mode=755"},
 		},
 	})
 	if err != nil {
@@ -168,6 +190,10 @@ func (a *Adapter) Create(ctx context.Context, op adapter.OpContext, s envspec.Sp
 	}
 	inst := &Instance{ad: a, envID: id, id: create.ID, name: name, network: createdNet,
 		spec: s, image: digest, credEnv: map[string]string{}}
+	if err := held.confirm(ctx); err != nil {
+		return inst, err
+	}
+	held.release()
 	if _, err := a.cli.ContainerStart(ctx, create.ID, client.ContainerStartOptions{}); err != nil {
 		// Partial success: hand the instance back with the error so
 		// the core records it and the release op cleans up.
@@ -281,6 +307,11 @@ func (i *Instance) Dispose(ctx context.Context, op adapter.OpContext, disp adapt
 	i.ad.removeNetwork(ctx, i.network)
 	if err != nil {
 		return engineErr(err)
+	}
+	if v := i.ad.volumes; v != nil {
+		// Its volumes may be free now. Failing to remove one is not
+		// failing to dispose of the container; the next fill tries again.
+		_ = v.trimTo(ctx, v.limit, 0)
 	}
 	return nil
 }

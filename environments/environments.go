@@ -76,6 +76,17 @@ type Config struct {
 	// when an environment that held leases is gone. Nil: a spec with
 	// Creds, and typing a secret, are unavailable.
 	Credentials Credentials
+	// VolumeDir keeps the records of the Docker volumes that hold mounted
+	// artifacts (envspec.Spec.Mounts). Managers and processes that share it
+	// share the volumes, so an artifact is copied once for all of them; every
+	// one of them must be allowed to read the others' artifacts' bytes from
+	// the Docker daemon. Empty uses <Dir>/volumes, which is this manager's
+	// own: ShutdownDrain then removes its volumes too.
+	VolumeDir string
+	// VolumeLimit is the most disk, in bytes, unused volumes may take; the
+	// least recently used go first. Zero means 20 GiB. A volume in use is
+	// never removed.
+	VolumeLimit int64
 	// Logger receives assembly notes (adapter skipped, rule trigger
 	// captures); nil discards.
 	Logger *slog.Logger
@@ -138,6 +149,17 @@ func WithRequestKey(key string) ProvisionOption {
 	return ProvisionOption{opt: core.WithRequestKey(key)}
 }
 
+// MountSources reads one artifact Spec.Mounts names. It is asked only for an
+// artifact that has no volume yet; every file entry must carry its digest.
+type MountSources func(ctx context.Context, artifact string) (envspec.Source, error)
+
+// WithMountSources supplies the artifacts a spec mounts. The library knows
+// nothing of artifact access: the caller checks that the owner may read each
+// one before it provisions, whether or not a volume already holds it.
+func WithMountSources(sources MountSources) ProvisionOption {
+	return ProvisionOption{opt: core.WithMountSources(adapter.MountSources(sources))}
+}
+
 func coreOpts(opts []ProvisionOption) []core.ProvisionOption {
 	out := make([]core.ProvisionOption, 0, len(opts))
 	for _, o := range opts {
@@ -159,6 +181,8 @@ type Manager struct {
 	rec       *signalcore.Recorder
 	rules     *rules.Engine
 	cancelMon context.CancelFunc
+	// ownVolumes is set when no other manager shares the artifact volumes.
+	ownVolumes *docker.Adapter
 
 	closeOnce sync.Once
 	closeErr  error
@@ -205,6 +229,16 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 
 	adapters := []adapter.Adapter{hostenv.Default(cfg.Dir, "")}
 	if dd, ok := dockerAdapter(ctx, managerID, mon, log); ok {
+		dir := cfg.VolumeDir
+		if dir == "" {
+			dir = filepath.Join(cfg.Dir, "volumes")
+			m.ownVolumes = dd
+		}
+		if err := dd.UseVolumes(dir, cfg.VolumeLimit); err != nil {
+			hub.Close()
+			cancelMon()
+			return nil, fmt.Errorf("artifact volumes: %w", err)
+		}
 		adapters = append(adapters, dd)
 	}
 	if cfg.AndroidSDK != "" {

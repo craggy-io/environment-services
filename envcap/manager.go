@@ -81,6 +81,9 @@ type ProvisionRequest struct {
 	Spec     envspec.Spec
 	Progress func(envspec.Progress)
 	NoWait   bool // fail at once instead of queueing at capacity
+	// Sources reads the artifacts Spec.Mounts names, for one that has no
+	// volume yet.
+	Sources func(ctx context.Context, artifact string) (envspec.Source, error)
 }
 
 // EnvResult is the outcome of a lifecycle-changing call: the durable

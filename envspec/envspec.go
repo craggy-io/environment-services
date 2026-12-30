@@ -127,6 +127,15 @@ type SignalRequest struct {
 	Required bool              `json:"required,omitempty"`
 }
 
+// Mount puts an artifact's tree in a container, always read-only. The tree is
+// copied once into a volume that later environments mount again, so a second
+// use of a large tree costs no copy.
+type Mount struct {
+	Artifact string `json:"artifact"`
+	// Path is where the tree appears; a relative one is under /work.
+	Path string `json:"path"`
+}
+
 // Spec is an environment request. Fields left zero inherit from Profile.
 type Spec struct {
 	Kind    Kind   `json:"kind,omitempty"`
@@ -144,6 +153,8 @@ type Spec struct {
 	Android          *AndroidOptions   `json:"android,omitempty"`
 	Host             *HostOptions      `json:"host,omitempty"`
 	Params           map[string]string `json:"params,omitempty"`
+	// Mounts are artifacts to mount read-only (containers only).
+	Mounts []Mount `json:"mounts,omitempty"`
 	// Key makes Provision idempotent: repeating a call with the same owner
 	// and key returns the existing environment.
 	Key string `json:"key,omitempty"`

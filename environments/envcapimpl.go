@@ -109,6 +109,9 @@ func (d *EnvCapDeps) acquireEnv(ctx context.Context, req envcap.ProvisionRequest
 	if req.NoWait {
 		opts = append(opts, core.NoWait())
 	}
+	if req.Sources != nil {
+		opts = append(opts, core.WithMountSources(req.Sources))
+	}
 	acquire := d.m.core.Provision
 	kind := store.OpProvision
 	if attach {

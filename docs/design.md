@@ -52,7 +52,11 @@ The contract (`internal/adapter`) mandates `Describe/Validate/Observe/
 Discover` and makes everything else optional (`Creator`, `Attacher`,
 `Executor`, `Transferrer`, `Snapshotter`, `Preparer`, `ImageBuilder`,
 `CredInjector`, `FSLister`, …), so a physical phone needs no `Create` and a
-container no `Attach`. Created resources are destroyed on release; attached
+container no `Attach`. `Mounter` is `Creator` for a spec with artifact
+mounts; the docker adapter keeps their volumes itself, in a directory several
+managers may share, because a volume outlives and is shared across the
+environments the core records. Its lease is the container's own reference, not
+a row that could disagree with Docker. Created resources are destroyed on release; attached
 resources are only disconnected. Each adapter owns its signal collectors,
 written against typed ports from its own adapter instance — no cross-adapter
 concrete types, no stringly-typed escape hatches. Discovery is scoped to

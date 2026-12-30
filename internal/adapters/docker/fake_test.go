@@ -19,6 +19,7 @@ import (
 	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/api/types/system"
+	"github.com/moby/moby/api/types/volume"
 	"github.com/moby/moby/client"
 
 	"github.com/craggy-io/environment-services/internal/xfer"
@@ -34,6 +35,7 @@ type fakeEngine struct {
 	networks   map[string]bool
 	images     map[string]string // ref -> id
 	execs      map[string]*fakeExec
+	volumes    map[string]*fakeVolume
 	seq        int
 
 	// knobs
@@ -41,6 +43,8 @@ type fakeEngine struct {
 	inspectErr error
 	removeErr  error
 	startErr   error
+	syncCode   int                                       // exit code of a volume's fill container
+	copyHook   func(client.CopyToContainerOptions) error // runs before an extraction
 
 	creates int
 	removes int
@@ -52,8 +56,15 @@ type fakeContainer struct {
 	cfg     *container.Config
 	hostCfg *container.HostConfig
 	running bool
+	exit    int
 	files   map[string][]byte // flat path -> content (archive tests)
 	logBuf  []byte            // framed log stream
+}
+
+type fakeVolume struct {
+	labels map[string]string
+	files  map[string][]byte
+	modes  map[string]int64
 }
 
 type fakeExec struct {
@@ -74,6 +85,7 @@ func newFakeEngine() *fakeEngine {
 		networks:   map[string]bool{},
 		images:     map[string]string{"busybox:latest": "sha256:busyboxid"},
 		execs:      map[string]*fakeExec{},
+		volumes:    map[string]*fakeVolume{},
 	}
 }
 
@@ -113,6 +125,13 @@ func (f *fakeEngine) ContainerCreate(ctx context.Context, o client.ContainerCrea
 			return client.ContainerCreateResult{}, fmt.Errorf("%w: container name %q already in use", cerrdefs.ErrConflict, o.Name)
 		}
 	}
+	if o.HostConfig != nil {
+		for _, m := range o.HostConfig.Mounts {
+			if f.volumes[m.Source] == nil { // like the daemon: a missing volume is made, empty
+				f.volumes[m.Source] = &fakeVolume{files: map[string][]byte{}, modes: map[string]int64{}}
+			}
+		}
+	}
 	id := f.nextID("cid")
 	fc := &fakeContainer{id: id, name: o.Name, cfg: o.Config, hostCfg: o.HostConfig, files: map[string][]byte{}}
 	f.containers[id] = fc
@@ -145,6 +164,10 @@ func (f *fakeEngine) ContainerStart(ctx context.Context, id string, o client.Con
 	c, err := f.find(id)
 	if err != nil {
 		return client.ContainerStartResult{}, err
+	}
+	if c.cfg != nil && len(c.cfg.Entrypoint) == 1 && c.cfg.Entrypoint[0] == "sync" {
+		c.exit = f.syncCode // runs to its end at once
+		return client.ContainerStartResult{}, nil
 	}
 	c.running = true
 	return client.ContainerStartResult{}, nil
@@ -223,7 +246,7 @@ func (f *fakeEngine) ContainerInspect(ctx context.Context, target string, o clie
 	return client.ContainerInspectResult{Container: container.InspectResponse{
 		ID: c.id, Name: "/" + c.name, Image: imgRef, Config: c.cfg, HostConfig: c.hostCfg,
 		NetworkSettings: netSettings,
-		State:           &container.State{Status: status, Running: c.running},
+		State:           &container.State{Status: status, Running: c.running, ExitCode: c.exit},
 	}}, nil
 }
 
@@ -358,6 +381,52 @@ func (f *fakeEngine) ExecInspect(ctx context.Context, execID string, o client.Ex
 	return client.ExecInspectResult{ID: ex.id, ContainerID: ex.cid, Running: false, ExitCode: ex.code}, nil
 }
 
+func (f *fakeEngine) VolumeCreate(ctx context.Context, o client.VolumeCreateOptions) (client.VolumeCreateResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.volumes[o.Name] = &fakeVolume{labels: o.Labels, files: map[string][]byte{}, modes: map[string]int64{}}
+	return client.VolumeCreateResult{Volume: volume.Volume{Name: o.Name, Labels: o.Labels}}, f.err()
+}
+
+func (f *fakeEngine) VolumeInspect(ctx context.Context, name string, o client.VolumeInspectOptions) (client.VolumeInspectResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.volumes[name]
+	if !ok {
+		return client.VolumeInspectResult{}, notFound("volume " + name)
+	}
+	return client.VolumeInspectResult{Volume: volume.Volume{Name: name, Labels: v.labels}}, f.err()
+}
+
+func (f *fakeEngine) VolumeList(ctx context.Context, o client.VolumeListOptions) (client.VolumeListResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var res client.VolumeListResult
+	for name, v := range f.volumes {
+		res.Items = append(res.Items, volume.Volume{Name: name, Labels: v.labels})
+	}
+	return res, f.err()
+}
+
+func (f *fakeEngine) VolumeRemove(ctx context.Context, name string, o client.VolumeRemoveOptions) (client.VolumeRemoveResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.volumes[name]; !ok {
+		return client.VolumeRemoveResult{}, notFound("volume " + name)
+	}
+	for _, c := range f.containers {
+		if c.hostCfg != nil {
+			for _, m := range c.hostCfg.Mounts {
+				if m.Source == name {
+					return client.VolumeRemoveResult{}, fmt.Errorf("%w: volume is in use by %s", cerrdefs.ErrConflict, c.id)
+				}
+			}
+		}
+	}
+	delete(f.volumes, name)
+	return client.VolumeRemoveResult{}, f.err()
+}
+
 type fakeSink struct {
 	f    *fakeEngine
 	c    *fakeContainer
@@ -373,8 +442,16 @@ func (s *fakeSink) Add(path string, mode int64, r io.Reader) error {
 		return nil
 	}
 	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	if s.c.hostCfg != nil {
+		for _, m := range s.c.hostCfg.Mounts {
+			if m.Target == s.dest {
+				s.f.volumes[m.Source].files[path], s.f.volumes[m.Source].modes[path] = b, mode
+				return nil
+			}
+		}
+	}
 	s.c.files[strings.TrimSuffix(s.dest, "/")+"/"+path] = b
-	s.f.mu.Unlock()
 	return nil
 }
 
@@ -387,6 +464,11 @@ func (f *fakeEngine) CopyToContainer(ctx context.Context, cid string, o client.C
 	f.mu.Unlock()
 	if err != nil {
 		return client.CopyToContainerResult{}, err
+	}
+	if f.copyHook != nil {
+		if err := f.copyHook(o); err != nil {
+			return client.CopyToContainerResult{}, err
+		}
 	}
 	_, err = xfer.ReadTar(ctx, o.Content, &fakeSink{f: f, c: c, dest: o.DestinationPath}, xfer.Options{})
 	return client.CopyToContainerResult{}, err

@@ -3,7 +3,7 @@
 // Unix socket. Podman's Docker-compatible socket also works; specs
 // never name either runtime. Defaults suit sample handling: per-env
 // internal networks, --cap-drop ALL, no-new-privileges, pids limit,
-// no host mounts.
+// no host mounts. Artifacts mount read-only from volumes (Volumes).
 //
 // Identity is new-only: containers and networks are named from the
 // deterministic env name (adapter.NameFor: craggy-<envID>) and
@@ -66,6 +66,10 @@ type engine interface {
 	ExecInspect(ctx context.Context, execID string, options client.ExecInspectOptions) (client.ExecInspectResult, error)
 	CopyToContainer(ctx context.Context, containerID string, options client.CopyToContainerOptions) (client.CopyToContainerResult, error)
 	CopyFromContainer(ctx context.Context, containerID string, options client.CopyFromContainerOptions) (client.CopyFromContainerResult, error)
+	VolumeCreate(ctx context.Context, options client.VolumeCreateOptions) (client.VolumeCreateResult, error)
+	VolumeInspect(ctx context.Context, volumeID string, options client.VolumeInspectOptions) (client.VolumeInspectResult, error)
+	VolumeList(ctx context.Context, options client.VolumeListOptions) (client.VolumeListResult, error)
+	VolumeRemove(ctx context.Context, volumeID string, options client.VolumeRemoveOptions) (client.VolumeRemoveResult, error)
 	ImageInspect(ctx context.Context, imageID string, inspectOpts ...client.ImageInspectOption) (client.ImageInspectResult, error)
 	ImageBuild(ctx context.Context, buildContext io.Reader, options client.ImageBuildOptions) (client.ImageBuildResult, error)
 	ImagePull(ctx context.Context, refStr string, options client.ImagePullOptions) (client.ImagePullResponse, error)
@@ -82,6 +86,8 @@ type Adapter struct {
 	Start func(context.Context) error
 	// BootTimeout bounds StartBackend (default bootTimeout).
 	BootTimeout time.Duration
+
+	volumes *Volumes // nil until UseVolumes: mounts are then refused
 
 	sidecarMu    sync.Mutex
 	sidecarBuilt bool
@@ -137,6 +143,9 @@ func (a *Adapter) Capacity(ctx context.Context) (memMB int64, cpus int, err erro
 func (a *Adapter) Validate(ctx context.Context, op adapter.OpContext, s envspec.Spec) error {
 	if s.PublishedTCPPort != 0 && s.Network != envspec.NetworkOpen && s.Network != envspec.NetworkEgress {
 		return fmt.Errorf("%w: published TCP port needs an open or egress container network", envspec.ErrInvalid)
+	}
+	if len(s.Mounts) > 0 && a.volumes == nil {
+		return fmt.Errorf("%w: this manager keeps no artifact volumes, so it cannot mount %s", adapter.ErrUnsupported, s.Mounts[0].Artifact)
 	}
 	if strings.EqualFold(s.Params["container.privileged"], "true") {
 		return fmt.Errorf("%w: privileged containers are never granted; remove container.privileged (sidecars get extra capabilities, targets never do)",

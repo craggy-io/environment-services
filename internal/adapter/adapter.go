@@ -141,6 +141,17 @@ type Creator interface {
 	Open(ctx context.Context, op OpContext, ref Ref) (Instance, error)
 }
 
+// MountSources reads the artifacts a spec mounts. It is asked only for one
+// whose tree the adapter does not already hold.
+type MountSources func(ctx context.Context, artifact string) (envspec.Source, error)
+
+// Mounter creates resources whose spec has Mounts: Create, with the trees to
+// mount. sources is nil when recovery repeats a creation whose caller is gone;
+// a tree not yet held then fails the creation.
+type Mounter interface {
+	CreateMounted(ctx context.Context, op OpContext, spec envspec.Spec, sources MountSources, progress func(envspec.Progress)) (Instance, error)
+}
+
 // Attacher connects to resources that exist independently (physical
 // devices). Attach verifies identity; release disconnects only.
 type Attacher interface {

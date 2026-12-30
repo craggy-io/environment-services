@@ -36,6 +36,53 @@ autonomous repair/reap (nil allows all); `Profiles` adds to the stock set
 the application's credential store (see [Credentials](#credentials)); nil
 makes a spec with `Creds`, and typing a secret, unavailable.
 
+## Artifact mounts
+
+`Spec.Mounts` puts an artifact's tree in a container, always read-only. The
+tree is copied once into a Docker volume, and every later container that
+mounts the same artifact uses that volume, so a large tree costs a copy once
+instead of once per container (100,000 small files: 17 s for the first
+container, 0.6 s for the next).
+
+```go
+h, err := mgr.Provision(ctx, owner, envspec.Spec{
+    Profile: "linux-tools",
+    Mounts:  []envspec.Mount{{Artifact: id, Path: "in/source"}},
+}, environments.WithMountSources(open)) // func(ctx, artifact) (envspec.Source, error)
+```
+
+- **Access is the caller's to check.** The library knows artifacts only by ID.
+  Check that the owner may read each one before every provision, because the
+  source is not asked for a tree that already has a volume.
+  `env.provision` does this (see [capabilities](capabilities.md)).
+- **Only whole trees are mounted.** A fill checks every file against the
+  digest its entry carries (an entry without one is refused), flushes the
+  volume to disk, and only then records it. A volume that no record names is
+  never mounted; the next fill removes it.
+- **Files belong to root and are readable by every user** of the container.
+  Executables stay executable. The mount is read-only for root too.
+- **The container is the lease.** Docker refuses to remove a volume that any
+  container refers to, so there is no lease to leak: it survives a crash of
+  the manager and ends when the container is removed.
+- **`VolumeLimit` bounds unused volumes** (20 GiB by default). Before a fill
+  and after a release, the least recently used go first. Volumes in use stay,
+  even over the limit.
+- **`VolumeDir` may be shared** between managers and processes; the records
+  and locks in it make each artifact fill once for all of them. It must be a
+  local disk. Left empty it is `<Dir>/volumes`, private to the manager, and
+  `ShutdownDrain` removes its volumes.
+- **Paths:** a folder inside `/work` (relative paths start there) or elsewhere
+  in the container, not `/work` itself, not under `/proc`, `/sys`, `/dev` or
+  `/run`, and no two that overlap.
+
+A provision the manager resumes by itself after a crash has no source. It
+mounts a volume that is ready and fails otherwise: provision again. Warm
+environments are never used for a spec with mounts.
+
+Deleting `VolumeDir` while Docker still has its volumes leaves them until the
+next fill over the same path. To remove them by hand, find them by label:
+`docker volume ls --filter label=craggy.volume.store`.
+
 ## Credentials
 
 The manager keeps no credential. The application implements

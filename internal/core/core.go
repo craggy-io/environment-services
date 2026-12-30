@@ -155,6 +155,7 @@ type Manager struct {
 	profiles     map[string]*profileState
 	runtime      map[string]*runtimeEnv
 	provisions   map[string]*provisionCall
+	sources      map[string]adapter.MountSources // by env, while it is being acquired
 	services     map[string]*managedService
 	closed       bool
 	driveLocks   map[string]*driveLock
@@ -236,6 +237,7 @@ func Open(ctx context.Context, c Config) (*Manager, error) {
 		profiles:     map[string]*profileState{},
 		runtime:      map[string]*runtimeEnv{},
 		provisions:   map[string]*provisionCall{},
+		sources:      map[string]adapter.MountSources{},
 		services:     map[string]*managedService{},
 		driveLocks:   map[string]*driveLock{},
 		warming:      map[string]bool{},

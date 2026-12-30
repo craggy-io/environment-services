@@ -2,6 +2,7 @@ package environments
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 
@@ -21,6 +22,9 @@ func (m *Manager) Close(ctx context.Context, mode ShutdownMode) error {
 			cm = core.ShutdownDrain
 		}
 		m.closeErr = m.core.Close(ctx, cm)
+		if mode == ShutdownDrain && m.ownVolumes != nil {
+			m.closeErr = errors.Join(m.closeErr, m.ownVolumes.DropVolumes(ctx))
+		}
 		if m.rules != nil {
 			m.rules.Close()
 		}
