@@ -79,8 +79,9 @@ A provision the manager resumes by itself after a crash has no source. It
 mounts a volume that is ready and fails otherwise: provision again. Warm
 environments are never used for a spec with mounts.
 
-Deleting `VolumeDir` while Docker still has its volumes leaves them until the
-next fill over the same path. To remove them by hand, find them by label:
+`environments.DropVolumes(ctx, dir)` removes a folder's volumes; call it before
+deleting the folder. Otherwise they stay until the next fill over the same
+path. To remove them by hand, find them by label:
 `docker volume ls --filter label=craggy.volume.store`.
 
 ## Credentials

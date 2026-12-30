@@ -13,6 +13,7 @@ package environments
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -273,6 +274,28 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 type discardWriter struct{}
 
 func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+// DropVolumes removes the artifact volumes kept for dir, a VolumeDir (or a
+// deleted manager's <Dir>/volumes) that nothing will use again. A volume that a
+// container still refers to stays. A folder that is missing or empty never
+// had a volume, and needs no Docker.
+func DropVolumes(ctx context.Context, dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) == 0) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dd, err := docker.New("")
+	if err != nil {
+		return err
+	}
+	if err := dd.UseVolumes(dir, 0); err != nil {
+		return err
+	}
+	return dd.DropVolumes(ctx)
+}
 
 // dockerAdapter registers the docker adapter when a client is
 // plausibly configured (docker binary on PATH or DOCKER_HOST set),

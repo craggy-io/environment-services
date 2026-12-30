@@ -84,9 +84,25 @@ func TestMountsSharedBetweenManagers(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	use(openMounts(t, t.TempDir(), filepath.Join(dir, "volumes")), 1)
+	shared := filepath.Join(dir, "volumes")
+	use(openMounts(t, t.TempDir(), shared), 1)
 	use(openMounts(t, dir, ""), 0)
 	if reads != 1 {
 		t.Fatalf("%d copies for two managers", reads)
+	}
+	use(openMounts(t, t.TempDir(), shared), 1)
+	if err := environments.DropVolumes(ctx, shared); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("docker", "volume", "ls", "-q", "--filter", "label=craggy.volume.artifact="+artifact).Output(); err != nil || len(out) != 0 {
+		t.Fatalf("volumes left: %q, %v", out, err)
+	}
+}
+
+func TestDropVolumesOfNothing(t *testing.T) {
+	for _, dir := range []string{t.TempDir(), filepath.Join(t.TempDir(), "missing")} {
+		if err := environments.DropVolumes(context.Background(), dir); err != nil {
+			t.Error(err)
+		}
 	}
 }
