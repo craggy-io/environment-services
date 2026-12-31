@@ -62,6 +62,10 @@ type Adapter struct {
 
 	mu    sync.Mutex
 	ports map[int]string // console port → env ID
+	// portLocks gives back the machine-wide lock on each port this adapter
+	// chose (see hostlock.go). A port it took over from an emulator that
+	// was already running has none.
+	portLocks map[int]func()
 	// preparing holds one token channel per variant: whoever prepares a
 	// variant, or boots from it for the first time, holds its token.
 	preparing map[string]chan struct{}

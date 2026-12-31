@@ -60,33 +60,53 @@ func (d *Adapter) allocPort(ctx context.Context, envID string) (int, error) {
 	if d.ports == nil {
 		d.ports = map[int]string{}
 	}
+	if d.portLocks == nil {
+		d.portLocks = map[int]func(){}
+	}
 	base := d.grpcBase()
 	for p := portFirst; p <= portLast; p += 2 {
 		if d.ports[p] != "" || inUse[p] {
 			continue
 		}
+		// A port looks free until its emulator has started listening, so
+		// another adapter choosing at the same moment would take it too.
+		// The port's lock is held from here until this adapter gives the
+		// port back.
+		release, ok, err := tryLockFile(portLockPath(p))
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			continue
+		}
 		grpc := base + (p-portFirst)/2
 		if !tcpPortAvailable(p) || !tcpPortAvailable(p+1) || !tcpPortAvailable(grpc) {
+			release()
 			continue
 		}
 		d.ports[p] = envID
+		d.portLocks[p] = release
 		return p, nil
 	}
 	return 0, fmt.Errorf("android: no free emulator console port in %d-%d", portFirst, portLast)
 }
 
 func (d *Adapter) freePort(p int) {
-	d.mu.Lock()
-	delete(d.ports, p)
-	d.mu.Unlock()
+	d.freePortForEnv(p, "")
 }
 
 func (d *Adapter) freePortForEnv(p int, envID string) {
 	d.mu.Lock()
+	var release func()
 	if envID == "" || d.ports[p] == envID {
 		delete(d.ports, p)
+		release = d.portLocks[p]
+		delete(d.portLocks, p)
 	}
 	d.mu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 func (d *Adapter) tuneAVDConfig(avdName string) {

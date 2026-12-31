@@ -345,7 +345,30 @@ func tailLines(s string, n int) string {
 
 // holdVariant waits for key's preparation token and returns what gives it
 // back. It gives up when ctx does.
+//
+// The token keeps this adapter's own callers apart. Adapters that share an
+// AVD home share the variant's base AVD, so the holder also takes a lock
+// file beside it (see hostlock.go).
 func (d *Adapter) holdVariant(ctx context.Context, key string) (func(), error) {
+	release, err := d.holdVariantHere(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if d.StateDir == "" && d.AVDHome == "" {
+		return release, nil
+	}
+	unlock, err := lockFile(ctx, filepath.Join(d.avdHome(), key+".prepare.lock"))
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		release()
+	}, nil
+}
+
+func (d *Adapter) holdVariantHere(ctx context.Context, key string) (func(), error) {
 	d.mu.Lock()
 	if d.preparing == nil {
 		d.preparing = map[string]chan struct{}{}

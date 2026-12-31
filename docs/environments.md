@@ -267,6 +267,25 @@ loopback-only). A physical device or another bridge needs an explicit
 release, expiry, warm reset and destroy close it, as do `Close` and
 cancelling the start `ctx`; `Receipt` stays readable afterwards.
 
+### Several managers on one machine
+
+A machine has one range of emulator console ports (5554 to 5584), and
+managers that share an `AVDHome` share each variant's base AVD. More than
+one manager may be open at once: a consumer that opens one for each job it
+runs, or two processes. The emulator adapter keeps them apart with lock
+files the operating system holds, which a holder that dies gives back:
+
+- A console port is locked from the moment a manager chooses it until that
+  manager gives it back. A port looks free until its emulator is listening,
+  so two managers choosing together would otherwise take the same one. The
+  locks are in the system temp folder, under `craggy-android-emulator`.
+- Preparing a variant, and the first boot from it, hold `<variant>.prepare.lock`
+  in the `AVDHome`. The emulator lets one process boot a base AVD writable at
+  a time; the second manager waits and finds the snapshot the first saved.
+
+Share one `AVDHome` between managers that should not each prepare their own
+copy of a variant, which takes minutes and several gigabytes.
+
 ### Emulator network
 
 An emulator's network follows the environment's `Network`:
