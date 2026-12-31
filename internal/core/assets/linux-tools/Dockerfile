@@ -4,7 +4,7 @@
 # downloads happen here, at build time; the environment runs with no
 # network. jadx and apktool are pinned to the same versions as the
 # apk-decompile worker image so decoded output matches across tools.
-FROM debian:bookworm-slim AS radare2-build
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS radare2-build
 
 ARG RADARE2_VERSION=6.2.4
 ARG RADARE2_SHA256=d88a27bdc4da2a5faa4b4223e0e92e6d6d8906dd46b98ea91475d851d703986d
@@ -25,7 +25,7 @@ RUN apt-get update \
     && meson install -C build \
     && rm -rf /tmp/radare2 /tmp/radare2.tar.xz
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
