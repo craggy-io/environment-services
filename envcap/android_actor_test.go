@@ -121,6 +121,25 @@ func TestOrdinaryActorTransportCannotTurnPayloadIntoShell(t *testing.T) {
 	}
 }
 
+// An activity that closes itself as soon as it is started draws no window.
+// Waiting for one held the dispatch until its 45 seconds ran out, and the
+// action, which had been made, was reported as a failure.
+func TestOrdinaryActorStartsAnActivityWithoutWaitingForAWindow(t *testing.T) {
+	d := newActorTestDevice()
+	a := map[string]any{"op": "start-activity", "component": "example.target/example.target.Redirect"}
+	p := actorTestPolicy()
+	out, err := invokeOrdinaryActor(t.Context(), d, p.ActorSHA256, p.Targets[0], a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["confirmed"] != true || len(d.commands) != 1 {
+		t.Fatalf("receipt %+v, commands %v", out, d.commands)
+	}
+	if !strings.HasPrefix(d.commands[0], "am start -n lab.craggy.actor/.Act --es cmd '") {
+		t.Fatalf("dispatch waits on the device: %s", d.commands[0])
+	}
+}
+
 func TestOrdinaryActorRejectsUIDForgeryAndChangedBuild(t *testing.T) {
 	for _, name := range []string{"forged uid", "changed target", "shared uid", "wrong actor digest"} {
 		t.Run(name, func(t *testing.T) {

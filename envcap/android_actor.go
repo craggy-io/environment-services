@@ -174,7 +174,11 @@ func invokeOrdinaryActor(ctx context.Context, d AndroidDevice, actorDigest strin
 	encoded := base64.StdEncoding.EncodeToString(envelope)
 	entry := "am broadcast --include-stopped-packages -n lab.craggy.actor/.ActReceiver"
 	if action["op"] == "start-activity" {
-		entry = "am start -W -n lab.craggy.actor/.Act"
+		// Not "am start -W": that waits for the actor's window to be drawn.
+		// The actor starts the target's activity and closes, so when the
+		// target's activity closes itself at once nothing is ever drawn and
+		// the wait never ends. The actor's result file says what happened.
+		entry = "am start -n lab.craggy.actor/.Act"
 	}
 	started := time.Now().UTC()
 	out, exit, err := d.Shell(ctx, entry+" --es cmd '"+encoded+"'")
