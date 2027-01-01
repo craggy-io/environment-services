@@ -301,6 +301,11 @@ files the operating system holds, which a holder that dies gives back:
   manager gives it back. A port looks free until its emulator is listening,
   so two managers choosing together would otherwise take the same one. The
   locks are in the system temp folder, under `craggy-android-emulator`.
+- Starting an emulator holds `<avd>.launch.lock` in the `AVDHome` until the
+  emulator is listening on its console port, which takes under a second.
+  Emulators of one read-only AVD started in the same instant lose one or two
+  in four: one exits within two seconds, with an access violation or with
+  code 0, or runs and never comes online.
 - Preparing a variant, and the first boot from it, hold `<variant>.prepare.lock`
   in the `AVDHome`. The emulator lets one process boot a base AVD writable at
   a time; the second manager waits and finds the snapshot the first saved.

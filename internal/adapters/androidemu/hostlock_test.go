@@ -2,6 +2,7 @@ package androidemu
 
 import (
 	"context"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -107,5 +108,91 @@ func TestAdaptersSharingAnAVDHomePrepareAVariantOneAtATime(t *testing.T) {
 	defer cancel()
 	if _, err := (&Adapter{AVDHome: home}).holdVariant(ctx, "v"); err == nil {
 		t.Fatal("a second adapter held a variant the first still holds")
+	}
+}
+
+// Emulators of one AVD start one at a time, whichever adapter starts them,
+// and the next goes as soon as the one before is listening.
+func TestEmulatorsOfOneAVDStartOneAtATime(t *testing.T) {
+	home := t.TempDir()
+	var inside, most atomic.Int32
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d := &Adapter{AVDHome: home}
+			started, err := d.holdLaunch(context.Background(), "craggy-one")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			n := inside.Add(1)
+			for {
+				m := most.Load()
+				if n <= m || most.CompareAndSwap(m, n) {
+					break
+				}
+			}
+			// The emulator takes a moment to listen on its console port.
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			port := ln.Addr().(*net.TCPAddr).Port
+			_ = ln.Close()
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				if again, err := net.Listen("tcp", ln.Addr().String()); err == nil {
+					defer again.Close()
+					time.Sleep(2 * time.Second)
+				}
+			}()
+			waitListening(context.Background(), port, make(chan struct{}), 5*time.Second)
+			inside.Add(-1)
+			started()
+		}()
+	}
+	wg.Wait()
+	if most.Load() != 1 {
+		t.Fatalf("%d emulators of one AVD were starting at once", most.Load())
+	}
+	// Another AVD is not kept waiting.
+	a, b := &Adapter{AVDHome: home}, &Adapter{AVDHome: home}
+	one, err := a.holdLaunch(context.Background(), "craggy-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	two, err := b.holdLaunch(ctx, "craggy-two")
+	if err != nil {
+		t.Fatalf("an emulator of another AVD waited for this one: %v", err)
+	}
+	two()
+}
+
+// An emulator that dies, or never listens, does not hold the others up for
+// longer than it must.
+func TestAStartThatFailsLetsTheNextGo(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	gone := make(chan struct{})
+	close(gone)
+	at := time.Now()
+	waitListening(context.Background(), port, gone, time.Minute)
+	if time.Since(at) > 5*time.Second {
+		t.Fatalf("waited %v for an emulator that had exited", time.Since(at))
+	}
+	at = time.Now()
+	waitListening(context.Background(), port, make(chan struct{}), 300*time.Millisecond)
+	if d := time.Since(at); d < 250*time.Millisecond || d > 5*time.Second {
+		t.Fatalf("waited %v for an emulator that never listened, with a limit of 300ms", d)
 	}
 }

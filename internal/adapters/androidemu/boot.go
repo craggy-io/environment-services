@@ -232,12 +232,28 @@ func (d *Adapter) bootEmulator(ctx context.Context, envID, avdName string, s env
 	var emuLog syncBuffer
 	cmd.Stdout = &emuLog
 	cmd.Stderr = &emuLog
+	// Emulators started on one AVD in the same instant trip over each
+	// other in their first second (holdLaunch). This one starts alone and
+	// lets the next go once it is listening.
+	started, err := d.holdLaunch(ctx, avdName)
+	if err != nil {
+		d.freePort(port)
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
+		started()
 		d.freePort(port)
 		return nil, fmt.Errorf("android: launch emulator: %w", err)
 	}
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	gone := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		close(gone)
+		exited <- err
+	}()
+	waitListening(ctx, port, gone, launchSettle)
+	started()
 
 	o := s.Android
 	inst := &Instance{ad: d, envID: envID, serial: serial, port: port, grpc: grpc,
