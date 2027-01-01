@@ -29,6 +29,9 @@ import (
 // container/network/image/exec behaviour to exercise identity,
 // presence mapping and lifecycle without a daemon.
 type fakeEngine struct {
+	builds     int    // image builds asked of the engine
+	buildLost  bool   // a build is refused because its tag appeared meanwhile
+	buildFails string // a build is refused with this message and leaves no image
 	mu         sync.Mutex
 	containers map[string]*fakeContainer // by ID
 	byName     map[string]string
@@ -540,6 +543,17 @@ func (f *fakeEngine) ImageBuild(ctx context.Context, buildContext io.Reader, o c
 	_, _ = io.Copy(io.Discard, buildContext)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.builds++
+	if f.buildFails != "" {
+		return client.ImageBuildResult{Body: io.NopCloser(strings.NewReader("{\"errorDetail\":{\"message\":\"" + f.buildFails + "\"}}\n"))}, nil
+	}
+	if f.buildLost {
+		// Another process tagged the same content while this build ran.
+		for _, tag := range o.Tags {
+			f.images[tag] = "sha256:built-elsewhere-" + tag
+		}
+		return client.ImageBuildResult{Body: io.NopCloser(strings.NewReader("{\"errorDetail\":{\"message\":\"AlreadyExists: image already exists\"}}\n"))}, nil
+	}
 	for _, tag := range o.Tags {
 		f.images[tag] = "sha256:built-" + tag
 	}

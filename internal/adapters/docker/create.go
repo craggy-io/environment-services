@@ -345,8 +345,19 @@ func imageTagFor(name, digest string) string {
 	return "craggy/" + clean + ":" + digest
 }
 
+// imageBuilds holds one lock for each content-tagged image, so that callers
+// in this process who want the same image build it once between them.
+var imageBuilds sync.Map
+
 // EnsureImage builds (content-tagged, no temp dir) or pulls a
 // profile image, streaming progress.
+//
+// Several callers may want one image at once: every station of a lab that
+// has just been given a changed worker does. The tag names the content, so
+// whoever finishes first has built the image for all of them. Callers in
+// this process wait for that build; a build lost to another process, which
+// the engine refuses because the tag has appeared meanwhile, is answered
+// with the image that is there.
 func (a *Adapter) EnsureImage(ctx context.Context, p envspec.Profile, digest string, progress func(envspec.Progress)) (string, string, error) {
 	report := func(stage, msg string, done, total int64) {
 		if progress != nil {
@@ -366,8 +377,17 @@ func (a *Adapter) EnsureImage(ctx context.Context, p envspec.Profile, digest str
 		return ref, id, err
 	}
 	ref := imageTagFor(p.Name, digest)
+	lock, _ := imageBuilds.LoadOrStore(ref, &sync.Mutex{})
+	lock.(*sync.Mutex).Lock()
+	defer lock.(*sync.Mutex).Unlock()
 	if id, exists, _ := a.imageDigest(ctx, ref); exists {
 		return ref, id, nil // same content builds once
+	}
+	built := func(failure error) (string, string, error) {
+		if id, exists, _ := a.imageDigest(ctx, ref); exists {
+			return ref, id, nil // another process built the same content first
+		}
+		return "", "", failure
 	}
 	var ctxBuf bytes.Buffer
 	src, err := contextSource(p.Build.Context)
@@ -391,7 +411,7 @@ func (a *Adapter) EnsureImage(ctx context.Context, p envspec.Profile, digest str
 		Remove: true, PullParent: false,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("docker: build %s: %w", p.Name, engineErr(err))
+		return built(fmt.Errorf("docker: build %s: %w", p.Name, engineErr(err)))
 	}
 	defer res.Body.Close()
 	step := int64(0)
@@ -405,7 +425,7 @@ func (a *Adapter) EnsureImage(ctx context.Context, p envspec.Profile, digest str
 			return "", "", err
 		}
 		if msg.Error != nil {
-			return "", "", fmt.Errorf("docker: build %s: %s", p.Name, msg.Error.Message)
+			return built(fmt.Errorf("docker: build %s: %s", p.Name, msg.Error.Message))
 		}
 		if line := strings.TrimSpace(msg.Stream); line != "" {
 			step++

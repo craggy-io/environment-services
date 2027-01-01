@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -354,6 +355,52 @@ func TestEnsureImageBuildAndPull(t *testing.T) {
 	}
 	if f.images[ref] != id {
 		t.Fatalf("image id mismatch: %q vs %q", f.images[ref], id)
+	}
+}
+
+func TestEnsureImageSharedBetweenBuilders(t *testing.T) {
+	ctx := context.Background()
+	profile := func(name string) envspec.Profile {
+		return envspec.Profile{Name: name, Build: &envspec.Build{Context: fstest.MapFS{
+			"Dockerfile": {Data: []byte("FROM busybox:latest\n")},
+		}}}
+	}
+
+	// Every station of a lab wants a changed worker's image at once.
+	a, f := newTestAdapter()
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, errs[i] = a.EnsureImage(ctx, profile("shared.one"), "aaa111", nil)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatalf("a builder that waited was refused: %v", err)
+		}
+	}
+	if f.builds != 1 {
+		t.Fatalf("engine built the image %d times, want once", f.builds)
+	}
+
+	// Another process finishes the same content first and the engine
+	// refuses this build's tag: the image that is there is the answer.
+	a, f = newTestAdapter()
+	f.buildLost = true
+	ref, id, err := a.EnsureImage(ctx, profile("shared.two"), "bbb222", nil)
+	if err != nil || ref != "craggy/shared.two:bbb222" || id != f.images[ref] || id == "" {
+		t.Fatalf("lost build: %q %q %v", ref, id, err)
+	}
+
+	// A build that fails and leaves no image still fails, with its reason.
+	a, f = newTestAdapter()
+	f.buildFails = "no such base image"
+	if _, _, err := a.EnsureImage(ctx, profile("shared.three"), "ccc333", nil); err == nil || !strings.Contains(err.Error(), "no such base image") {
+		t.Fatalf("failed build: %v", err)
 	}
 }
 
