@@ -33,6 +33,9 @@ func sharedManager(t *testing.T, ledger string) *Manager {
 		Name: "host-big", Kind: envspec.Host,
 		Resources: envspec.Resources{CPUs: 1, MemoryMB: 5000}, TTL: time.Hour,
 	}}
+	// A harness opens a manager for each station it runs, all under its
+	// lab's one ID.
+	cfg.ManagerID = "mgr_lab"
 	if ledger != "" {
 		cfg.SharedPools = map[envspec.Pool]string{envspec.PoolHost: ledger}
 	}
@@ -136,17 +139,18 @@ func TestAManagerThatGoesGivesItsRoomBack(t *testing.T) {
 		t.Fatalf("a manager closed and its room was not given back: %v", err)
 	}
 	// A process that dies drops its lock and leaves its file behind.
+	dead := b.shared.id
 	b.simulateCrash()
-	if err := os.WriteFile(filepath.Join(ledger, b.ManagerID()+".json"), []byte(`{"cpus":1,"memory_mb":5000}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(ledger, dead+".json"), []byte(`{"cpus":1,"memory_mb":5000}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ledger, b.ManagerID()+".held"), nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(ledger, dead+".held"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := big(c, NoWait()); err != nil {
 		t.Fatalf("a dead manager's record still held its room: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(ledger, b.ManagerID()+".json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(ledger, dead+".json")); !os.IsNotExist(err) {
 		t.Fatalf("a dead manager's record was left in the ledger: %v", err)
 	}
 }

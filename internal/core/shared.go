@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,11 +46,14 @@ type sharedCost struct {
 
 const sharedPublishEvery = 250 * time.Millisecond
 
-func newSharedPools(dirs map[envspec.Pool]string, id string) *sharedPools {
+// newSharedPools gives this open manager an entry of its own. A ManagerID
+// does not name one: a consumer may open several managers under one ID, each
+// over its own directory, and they are separate holders of the pool.
+func newSharedPools(dirs map[envspec.Pool]string) *sharedPools {
 	if len(dirs) == 0 {
 		return nil
 	}
-	return &sharedPools{dirs: dirs, id: id, held: map[envspec.Pool]func(){}, said: map[envspec.Pool]sharedCost{}}
+	return &sharedPools{dirs: dirs, id: envspec.NewID("open_"), held: map[envspec.Pool]func(){}, said: map[envspec.Pool]sharedCost{}}
 }
 
 // admit takes the pool's lock. Whoever holds it is deciding whether a
@@ -117,7 +121,7 @@ func (s *sharedPools) say(pool envspec.Pool, c sharedCost) error {
 			return err
 		}
 		if !ok {
-			return Invalidf("another manager is open as %s", s.id)
+			return fmt.Errorf("pool ledger entry %s is held by another manager", base)
 		}
 		s.held[pool] = release
 	} else if s.said[pool] == c {

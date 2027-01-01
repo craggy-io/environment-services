@@ -281,7 +281,7 @@ func Open(ctx context.Context, c Config) (*Manager, error) {
 	if c.EndLeftovers {
 		m.endLeftovers(ctx)
 	}
-	if m.shared = newSharedPools(c.SharedPools, m.cfg.ManagerID); m.shared != nil {
+	if m.shared = newSharedPools(c.SharedPools); m.shared != nil {
 		m.publishShared()
 		m.wg.Add(1)
 		go m.sharedLoop()
