@@ -161,6 +161,18 @@ func TestAndroidDeviceExtraCapabilitiesAndSecretHandles(t *testing.T) {
 		t.Fatalf("expected installed apk bytes, got %q", dev.installed)
 	}
 
+	// An APK inside an artifact that holds several files is installed by its path.
+	tree := arts.seed(map[string][]byte{"a/notes.txt": []byte("notes"), "components/0000/original.apk": []byte("PK\x03\x04inner")})
+	if _, err := v.Invoke(ctx, "env.android.install", json.RawMessage(`{"env":"`+prov.Env+`","artifact":"`+tree+`","path":"components/0000/original.apk"}`)); err != nil {
+		t.Fatalf("install by path: %v", err)
+	}
+	if dev.installed != "PK\x03\x04inner" {
+		t.Fatalf("installed %q, not the file at the path", dev.installed)
+	}
+	if _, err := v.Invoke(ctx, "env.android.install", json.RawMessage(`{"env":"`+prov.Env+`","artifact":"`+tree+`","path":"components/0000/missing.apk"}`)); err == nil || !strings.Contains(err.Error(), "holds no file") {
+		t.Fatalf("a path the artifact does not hold: %v", err)
+	}
+
 	// 4. package.snapshot & package.sequence
 	seqIn, _ := json.Marshal(map[string]any{
 		"env": prov.Env,

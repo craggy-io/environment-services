@@ -10,6 +10,7 @@ import "encoding/json"
 type androidInstallIn struct {
 	Env      string `json:"env" jsonschema:"environment id (env_…) from env.provision, env.list or env.status"`
 	Artifact string `json:"artifact" jsonschema:"APK artifact id"`
+	Path     string `json:"path,omitempty" jsonschema:"the APK's path inside an artifact that holds several files; left out, the artifact's first file is installed"`
 	Replace  bool   `json:"replace,omitempty" jsonschema:"reinstall over an existing install, keeping its data"`
 }
 

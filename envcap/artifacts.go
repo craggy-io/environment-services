@@ -226,3 +226,20 @@ func openFirstFile(ctx context.Context, src envspec.Source) (io.ReadCloser, erro
 	}
 	return nil, errors.New("artifact has no files")
 }
+
+// openAPK opens the file to install: the one at path, or the artifact's
+// first file when no path is given.
+func openAPK(ctx context.Context, src envspec.Source, path string) (io.ReadCloser, error) {
+	if path == "" {
+		return openFirstFile(ctx, src)
+	}
+	for en, err := range src.Entries(ctx) {
+		if err != nil {
+			return nil, err
+		}
+		if en.Path == path && !en.IsDir() {
+			return src.Open(ctx, en)
+		}
+	}
+	return nil, &agentError{Code: "invalid", Message: fmt.Sprintf("env.android.install: the artifact holds no file %q", path)}
+}

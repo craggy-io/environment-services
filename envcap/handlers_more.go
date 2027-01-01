@@ -60,7 +60,7 @@ func (s *set) buildAndroid() []capability {
 					if err != nil {
 						return err
 					}
-					rc, err := openFirstFile(ctx, src)
+					rc, err := openAPK(ctx, src, in.Path)
 					if err != nil {
 						return err
 					}
