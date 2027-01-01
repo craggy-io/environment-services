@@ -40,6 +40,16 @@ func TestOrdinaryActorGrantRejectsOtherTargetsAndShellInputs(t *testing.T) {
 	if _, err := actorTarget(nil, map[string]any{"op": "read", "uri": "content://example.provider/data"}); err == nil {
 		t.Fatal("missing host policy accepted")
 	}
+	// A refusal names the target the caller chose, so a person can list it.
+	for a, want := range map[string]string{"other.app/.Main": "on other.app is outside", "content://other.provider/data": "on content://other.provider is outside"} {
+		args := map[string]any{"op": "start-activity", "component": a}
+		if strings.HasPrefix(a, "content:") {
+			args = map[string]any{"op": "query", "uri": a}
+		}
+		if _, err := actorTarget(actorTestPolicy(), args); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal does not name %s: %v", a, err)
+		}
+	}
 	for _, a := range []map[string]any{
 		{"op": "query", "uri": "content://example.provider/data"},
 		{"op": "start-activity", "component": "example.target/.Main"},

@@ -112,7 +112,12 @@ func actorTarget(p *AndroidActorPolicy, a map[string]any) (AndroidActorTarget, e
 			return t, nil
 		}
 	}
-	return AndroidActorTarget{}, &agentError{Code: "denied", Message: "ordinary actor action is outside the host target grant"}
+	// The caller chose the target, so naming it back tells it nothing new.
+	what := pkg
+	if what == "" {
+		what = "content://" + authority
+	}
+	return AndroidActorTarget{}, &agentError{Code: "denied", Message: "ordinary actor action on " + what + " is outside the host target grant: the host's android_actor policy lists no target with that package or authority"}
 }
 
 func actorIdentity(ctx context.Context, d AndroidDevice, pkg, digest string) (envspec.PackageSnapshot, error) {
