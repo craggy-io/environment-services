@@ -41,6 +41,16 @@ request_key)` operation row whose request digest must match on retry.
 Admission is a recomputed sum over durable rows, so capacity cannot leak
 through lost callbacks.
 
+A machine has one Docker VM and one set of memory, and several managers may
+be open on it, in one process or in many. Each keeps a file in the machine's
+ledger for a pool that says what it has reserved, and holds an operating
+system lock beside it while it is open. Admission adds what the other
+managers say to its own sum, under one lock for the pool, and says what it
+took before it lets the lock go. A request that does not fit waits, and is
+let in when another manager releases. A manager that dies drops its lock and
+the next reader removes its file. What a manager left running after closing
+without a drain is not counted until a manager opens on its directory again.
+
 Durable operations exist only for `provision | release | reset | attach`.
 Exec, Push, Pull and device actions stay ephemeral, fenced per call by a
 generation+epoch handle check. There is no second job system: registry jobs

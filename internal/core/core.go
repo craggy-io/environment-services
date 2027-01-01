@@ -81,6 +81,10 @@ type Config struct {
 	// running: every environment recorded as live, warm or held, and
 	// every resource of this manager's with no record (endLeftovers).
 	EndLeftovers bool
+	// SharedPools names, for each pool every manager on this machine draws
+	// on, the directory of the machine's ledger for it (sharedPools). A
+	// pool left out is this manager's alone.
+	SharedPools map[envspec.Pool]string
 }
 
 // ShutdownMode selects what Close does with live environments.
@@ -162,6 +166,7 @@ type Manager struct {
 	backendStart chan struct{}
 	unwatch      []func()
 	provMu       sync.Mutex // serialises admission + provision insert
+	shared       *sharedPools
 	credSync     sync.Mutex // serialises SyncCredentials
 	warmMu       sync.Mutex
 	warming      map[string]bool
@@ -275,6 +280,11 @@ func Open(ctx context.Context, c Config) (*Manager, error) {
 	}
 	if c.EndLeftovers {
 		m.endLeftovers(ctx)
+	}
+	if m.shared = newSharedPools(c.SharedPools, m.cfg.ManagerID); m.shared != nil {
+		m.publishShared()
+		m.wg.Add(1)
+		go m.sharedLoop()
 	}
 	m.reconcileServicesAtOpen(ctx)
 
@@ -1044,6 +1054,16 @@ func (m *Manager) PoolCapacity(pool envspec.Pool) envspec.PoolCapacity {
 	if cpus, mem, err := m.store.ReservedCost(pool); err == nil {
 		pc.ReservedCPUs, pc.ReservedMemoryMB = cpus, mem
 	}
+	// What other managers on the machine hold is reserved too.
+	if m.ctx != nil {
+		if release, err := m.shared.admit(m.ctx, pool); err == nil {
+			if other, err := m.shared.others(pool); err == nil {
+				pc.ReservedCPUs += other.CPUs
+				pc.ReservedMemoryMB += other.MemoryMB
+			}
+			release()
+		}
+	}
 	return pc
 }
 
@@ -1306,6 +1326,7 @@ func (m *Manager) shutdown() {
 		m.cancel()
 	}
 	m.wg.Wait()
+	m.shared.close()
 	if m.acts != nil {
 		m.acts.stopAll()
 	}

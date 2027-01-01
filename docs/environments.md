@@ -36,6 +36,28 @@ autonomous repair/reap (nil allows all); `Profiles` adds to the stock set
 the application's credential store (see [Credentials](#credentials)); nil
 makes a spec with `Creds`, and typing a secret, unavailable.
 
+### Several managers, one machine's memory
+
+More than one manager may be open on a machine: a consumer that opens one
+for each job it runs, or two processes. They share the host's memory and
+processors and the Docker VM's, so they count each other's reservations. A
+request is let in when it fits beside what every manager on the machine
+holds. Otherwise it waits, and its progress says how much is reserved on the
+machine, or with `NoWait` it fails with `ErrNoCapacity`.
+
+- The ledger is in the system temp folder, under `craggy-environments/pools`,
+  with one folder for the host and one for each Docker daemon (told apart by
+  `DOCKER_HOST`). `PoolLedgerDir` puts it elsewhere.
+- Each manager keeps a file there that says what it has reserved and holds
+  a lock beside it. A manager that dies drops the lock, and its file is
+  removed by the next manager that reads the ledger.
+- A manager opened with a `HostSampler` has an invented host and keeps its
+  pools to itself, unless `PoolLedgerDir` is set.
+- What a manager left running after `ShutdownDisconnect` is not counted
+  until a manager opens on its `Dir` again.
+- A profile's memory is what it reserves. Three environments of 28 GiB do
+  not run together in a 43 GiB Docker VM: the third and the second wait.
+
 ## Artifact mounts
 
 `Spec.Mounts` puts an artifact's tree in a container, always read-only. The

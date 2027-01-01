@@ -12,6 +12,8 @@ package environments
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +64,14 @@ type Config struct {
 	// HostSampler overrides host sampling (tests); nil samples the
 	// real host once per second.
 	HostSampler func() (envspec.HostSnapshot, error)
+	// PoolLedgerDir is where the managers on this machine record what each
+	// has reserved of the memory and processors they share: the host's, and
+	// the Docker VM's. A request is let in only when it fits beside what
+	// every one of them holds, and waits otherwise. Empty uses one place
+	// for the machine, so managers in separate processes count each other,
+	// unless HostSampler is set: a manager with an invented host keeps its
+	// pools to itself.
+	PoolLedgerDir string
 	// Profiles are registered in addition to the stock profiles and the
 	// user profiles bundle at <Dir>/profiles. They don't override either:
 	// a Profiles name that is already defined is an Open error.
@@ -261,6 +271,7 @@ func Open(ctx context.Context, cfg Config) (*Manager, error) {
 		Host: mon, Credentials: cfg.Credentials, Redactor: redactor, Signals: hub,
 		Profiles: cfg.Profiles, MutationPolicy: cfg.MutationPolicy,
 		EndLeftovers: cfg.EndLeftovers,
+		SharedPools:  sharedPools(cfg),
 	})
 	if err != nil {
 		hub.Close()
@@ -295,6 +306,27 @@ func DropVolumes(ctx context.Context, dir string) error {
 		return err
 	}
 	return dd.DropVolumes(ctx)
+}
+
+// sharedPools names the machine's ledger for each pool. Docker daemons are
+// told apart by DOCKER_HOST: two of them are two pools.
+func sharedPools(cfg Config) map[envspec.Pool]string {
+	dir := cfg.PoolLedgerDir
+	if dir == "" {
+		if cfg.HostSampler != nil {
+			return nil
+		}
+		dir = filepath.Join(os.TempDir(), "craggy-environments", "pools")
+	}
+	daemon := "docker"
+	if host := os.Getenv("DOCKER_HOST"); host != "" {
+		sum := sha256.Sum256([]byte(host))
+		daemon += "-" + hex.EncodeToString(sum[:6])
+	}
+	return map[envspec.Pool]string{
+		envspec.PoolHost:   filepath.Join(dir, "host"),
+		envspec.PoolDocker: filepath.Join(dir, daemon),
+	}
 }
 
 // dockerAdapter registers the docker adapter when a client is

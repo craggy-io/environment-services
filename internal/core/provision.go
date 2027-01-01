@@ -75,12 +75,32 @@ func (m *Manager) fits(cost adapter.Cost) (fits bool, impossible bool, err error
 	if cost.MemoryMB > pc.MemoryMB || (cost.CPUs > 0 && cost.CPUs > pc.CPUs) {
 		return false, true, nil
 	}
+	// The pool's lock is held from the sum to the word that this request
+	// was let in, so another manager on the machine cannot take the same
+	// room in between.
+	release, err := m.shared.admit(m.ctx, cost.Pool)
+	if err != nil {
+		return false, false, err
+	}
+	defer release()
 	byPhase, err := m.store.ReservedCostByPhase(cost.Pool)
 	if err != nil {
 		return false, false, err
 	}
-	totalMem := byPhase.AcquiringMemMB + byPhase.PresentMemMB
-	totalCPU := byPhase.AcquiringCPUs + byPhase.PresentCPUs
+	other, err := m.shared.others(cost.Pool)
+	if err != nil {
+		return false, false, err
+	}
+	ownMem := byPhase.AcquiringMemMB + byPhase.PresentMemMB
+	ownCPU := byPhase.AcquiringCPUs + byPhase.PresentCPUs
+	defer func() {
+		if fits && err == nil {
+			err = m.shared.say(cost.Pool, sharedCost{CPUs: ownCPU + cost.CPUs, MemoryMB: ownMem + cost.MemoryMB})
+			fits = err == nil
+		}
+	}()
+	totalMem := ownMem + other.MemoryMB
+	totalCPU := ownCPU + other.CPUs
 	availMem := pc.MemoryMB - totalMem
 	// Measured host free RAM already reflects present envs; only acquiring
 	// reservations have yet to allocate. Gate on hostmon's `have` flag rather
@@ -367,7 +387,7 @@ func (m *Manager) insertAcquire(ctx context.Context, in acquireInsert) (store.En
 					RequestedCPUs: cost.CPUs, RequestedMemoryMB: cost.MemoryMB,
 					CapacityCPUs: pc.CPUs, CapacityMemoryMB: pc.MemoryMB,
 					ReservedCPUs: pc.ReservedCPUs, ReservedMemoryMB: pc.ReservedMemoryMB,
-					Message: fmt.Sprintf("queued for %s capacity: needs %d MiB, %d MiB free", cost.Pool, cost.MemoryMB, pc.FreeMB)})
+					Message: fmt.Sprintf("queued for %s capacity: needs %d MiB, and %d of %d MiB are reserved on this machine", cost.Pool, cost.MemoryMB, pc.ReservedMemoryMB, pc.MemoryMB)})
 			}
 			select {
 			case <-ctx.Done():

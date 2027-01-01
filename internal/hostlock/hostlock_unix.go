@@ -1,6 +1,6 @@
 //go:build !windows
 
-package androidemu
+package hostlock
 
 import (
 	"errors"

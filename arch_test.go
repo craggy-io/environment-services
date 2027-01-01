@@ -34,12 +34,12 @@ func TestLayering(t *testing.T) {
 			"./internal/adapter", "./internal/adb", "./internal/androiddev",
 			"./internal/adapters/androidemu", "./internal/adapters/androidphys",
 			"./internal/adapters/docker", "./internal/adapters/hostenv",
-			"./internal/core", "./internal/envtestfake", "./internal/hostmon",
+			"./internal/core", "./internal/envtestfake", "./internal/hostlock", "./internal/hostmon",
 			"./internal/rules", "./internal/signalcore", "./internal/store",
 			"./internal/redact", "./internal/xfer",
 		},
 		Rules: []archtest.Rule{
-			allow([]string{"./envspec", "./internal/adb", "./internal/redact"}),
+			allow([]string{"./envspec", "./internal/adb", "./internal/hostlock", "./internal/redact"}),
 			allow([]string{"./envcap"}, "./envspec"),
 			allow([]string{"./environments"}, "./envspec", "./envcap",
 				"./internal/adapter", "./internal/adapters/...",
@@ -55,8 +55,8 @@ func TestLayering(t *testing.T) {
 			allow([]string{"./internal/adapters/docker", "./internal/adapters/hostenv", "./internal/envtestfake"},
 				"./envspec", "./internal/adapter", "./internal/signalcore", "./internal/xfer"),
 			allow([]string{"./internal/adapters/androidemu", "./internal/adapters/androidphys"},
-				"./envspec", "./internal/adapter", "./internal/adb", "./internal/androiddev", "./internal/signalcore"),
-			allow([]string{"./internal/core"}, "./envspec", "./internal/adapter", "./internal/hostmon",
+				"./envspec", "./internal/adapter", "./internal/adb", "./internal/androiddev", "./internal/hostlock", "./internal/signalcore"),
+			allow([]string{"./internal/core"}, "./envspec", "./internal/adapter", "./internal/hostlock", "./internal/hostmon",
 				"./internal/redact", "./internal/signalcore", "./internal/store", "./internal/xfer"),
 			{
 				// Consumers' domain packages alias envspec's record types, so it
